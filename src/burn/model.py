@@ -6,11 +6,12 @@ import dataclasses
 import enum
 import itertools
 import time
-from collections.abc import Iterable
+import types
+from collections.abc import Iterable, Mapping
 
 __all__ = [
     "Call",
-    "Gauge",
+    "Credits",
     "Quota",
     "Reading",
     "Row",
@@ -30,15 +31,15 @@ BLOCK = 300 * 60  # Claude Code's rolling quota block, in seconds
 CACHE_TTL = 5 * 60  # short cache lifetime, in seconds
 
 
-
 class Source(enum.StrEnum):
     """The agent a transcript came from. The value is its short display key."""
 
     CLAUDE = "cc"
     CODEX = "cx"
+    ANTIGRAVITY = "ag"
 
 
-FANOUT_TOOLS = frozenset({"Task", "Agent", "Workflow"})
+FANOUT_TOOLS = frozenset({"Task", "Agent", "Workflow", "invoke_subagent", "run_workflow", "swarm"})
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -75,7 +76,7 @@ class Usage:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class Call:
-    """One API request from either agent."""
+    """One API request from any agent."""
 
     at: float
     source: Source
@@ -110,17 +111,8 @@ class Tooling:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class Gauge:
-    """A quota window reported by Codex."""
-
-    used_percent: float
-    window_minutes: int
-    resets_at: float | None = None
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
 class Quota:
-    """Quota window for the signed-in Anthropic account."""
+    """One quota window of an agent's account."""
 
     name: str
     group: str
@@ -143,12 +135,20 @@ class Spend:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class Credits:
+    """A prepaid credit balance with no cap, as Antigravity reports it."""
+
+    remaining: int
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class Reading:
     """Reported quota data, or its window shape while values are pending."""
 
     at: float
     windows: tuple[Quota, ...] = ()
     spend: Spend | None = None
+    credits: Credits | None = None
     # Draw the last known windows while values are pending.
     pending: bool = False
 
@@ -160,8 +160,14 @@ class Snapshot:
     at: float = dataclasses.field(default_factory=time.time)
     calls: tuple[Call, ...] = ()
     tools: tuple[Tooling, ...] = ()
-    gauges: tuple[Gauge, ...] = ()
-    reading: Reading | None = None  # Quota data from Claude.
+    # Quota data per agent. Account-wide: no agent or time filter narrows it.
+    quotas: Mapping[Source, Reading] = dataclasses.field(
+        default_factory=lambda: types.MappingProxyType({})
+    )
+
+    def __post_init__(self) -> None:
+        # Copy and freeze whatever mapping was passed, so no caller can mutate it.
+        object.__setattr__(self, "quotas", types.MappingProxyType(dict(self.quotas)))
 
     def since(self, seconds: float) -> Snapshot:
         """Return data from the last ``seconds``."""

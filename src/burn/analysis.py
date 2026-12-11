@@ -68,7 +68,7 @@ def snapshot_table(snapshot: Snapshot, needle: str = "") -> list[Row]:
                 project=project,
                 model=main[-1].model,
                 ctx=main[-1].prefix,
-                cache=100 * total.cache_read / max(total.cache_read + total.cache_write, 1),
+                cache=100 * total.cache_read / max(total.prefix, 1),
                 think=sum(c.thinking for c in items),
                 weight=weight,
                 rate=sum(c.weight for c in items if c.at >= snapshot.at - 300) / 5,

@@ -18,7 +18,6 @@ from .model import Row, Snapshot, Source
 __all__ = ["View"]
 
 
-
 class Mode(enum.StrEnum):
     """What the keyboard is driving: the table, the help screen, or the filter prompt."""
 

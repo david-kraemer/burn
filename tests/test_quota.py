@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import io
 import json
+import os
 import subprocess
 import sys
 import time
@@ -17,6 +18,11 @@ from burn.model import Quota, Reading, Spend
 # The offline fixture replaces the module attribute. Keep the real function so
 # the request path can be tested.
 REPORTED = quota._reported
+
+
+def claimed():
+    """Claim Claude's request lease, as quota_reading does."""
+    return quota._leased(quota.CACHE, quota.QUOTA_TIMEOUT)
 
 
 def opened(payload):
@@ -205,7 +211,7 @@ def polled(monkeypatch):
 
 def test_reading_survives_cache_round_trip(polled):
     taken = quota.quota_reading()
-    assert quota._cached() == (taken, 0.0, 0.0)
+    assert quota._cached(quota.CACHE) == (taken, 0.0, 0.0)
 
 
 def test_fresh_cache_skips_request(polled):
@@ -246,9 +252,9 @@ def test_stale_reading_keeps_windows_but_not_values(
 def test_corrupt_cache_returns_no_reading(polled):
     quota.quota_reading()
     quota.CACHE.write_text("{ not json")
-    assert quota._cached() == (None, 0.0, 0.0)
+    assert quota._cached(quota.CACHE) == (None, 0.0, 0.0)
     quota.CACHE.write_text(json.dumps({"at": 1.0, "windows": [{"bogus": 1}]}))
-    assert quota._cached() == (None, 0.0, 0.0)
+    assert quota._cached(quota.CACHE) == (None, 0.0, 0.0)
 
 
 def test_unwritable_cache_does_not_break_reading(polled, monkeypatch, tmp_path):
@@ -257,7 +263,7 @@ def test_unwritable_cache_does_not_break_reading(polled, monkeypatch, tmp_path):
     blocked.write_text("this is a file, not the cache directory")
     monkeypatch.setattr(quota, "CACHE", blocked / "quota.json")
     assert quota.quota_reading() is not None
-    assert quota._cached() == (None, 0.0, 0.0)
+    assert quota._cached(quota.CACHE) == (None, 0.0, 0.0)
 
 
 def test_missing_cache_and_endpoint_return_none(monkeypatch):
@@ -356,7 +362,7 @@ def test_success_resets_the_delay(monkeypatch):
         expire_delay()
     monkeypatch.setattr(quota, "_reported", lambda: quota.Response(PAYLOAD))
     quota.quota_reading()
-    assert quota._cached()[1:] == (0.0, 0.0)
+    assert quota._cached(quota.CACHE)[1:] == (0.0, 0.0)
     record = json.loads(quota.CACHE.read_text())
     quota.CACHE.write_text(json.dumps({**record, "at": record["at"] - quota.QUOTA_TTL}))
     monkeypatch.setattr(quota, "_reported", lambda: quota.Response())
@@ -400,17 +406,17 @@ def test_claim_blocks_a_concurrent_request(polled, monkeypatch):
     """Instances started together can reach the request. The claim allows one request."""
     taken = quota.quota_reading()
     monkeypatch.setattr(quota, "QUOTA_TTL", 0.0)
-    assert quota._leased(), "the claim must be free after a completed request"
+    assert claimed(), "the claim must be free after a completed request"
     monkeypatch.setattr(quota, "_reported", lambda: pytest.fail("requested under a claim"))
     assert quota.quota_reading() == taken
-    quota._release()
+    quota._release(quota.CACHE)
 
 
 def test_expired_claim_is_reclaimed(polled, monkeypatch):
     """A dead process must not block later instances."""
     quota.quota_reading()
     monkeypatch.setattr(quota, "QUOTA_TTL", 0.0)
-    assert quota._leased()
+    assert claimed()
     monkeypatch.setattr(quota, "QUOTA_TIMEOUT", 0.0)  # Every claim is older than a request.
     assert quota.quota_reading().windows
 
@@ -419,7 +425,7 @@ def test_failed_request_drops_claim(polled, monkeypatch):
     monkeypatch.setattr(quota, "_reported", lambda: 1 / 0)
     with pytest.raises(ZeroDivisionError):
         quota.quota_reading()
-    assert quota._leased(), "a raising request must still drop the claim"
+    assert claimed(), "a raising request must still drop the claim"
 
 
 def test_claimant_rereads_the_record_another_process_just_saved(polled, monkeypatch):
@@ -429,10 +435,10 @@ def test_claimant_rereads_the_record_another_process_just_saved(polled, monkeypa
     record = json.loads(quota.CACHE.read_text())
     leased = quota._leased
 
-    def raced():
+    def raced(*args):
         # Another process failed and saved its delay between the check and the claim.
         quota.CACHE.write_text(json.dumps({**record, "retry_at": time.time() + 300}))
-        return leased()
+        return leased(*args)
 
     monkeypatch.setattr(quota, "_leased", raced)
     monkeypatch.setattr(quota, "_reported", lambda: pytest.fail("requested during delay"))
@@ -478,7 +484,7 @@ def test_unusable_cache_does_not_block_request(polled, monkeypatch, tmp_path):
     blocked = tmp_path / "blocked"
     blocked.write_text("this is a file, not the cache directory")
     monkeypatch.setattr(quota, "CACHE", blocked / "quota.json")
-    assert quota._leased() and quota._leased()
+    assert claimed() and claimed()
 
 
 # --------------------------------------------------------------------- shape
@@ -503,3 +509,246 @@ def test_current_shape_carries_values(polled, monkeypatch):
 
 def test_no_shape_exists_before_first_reading():
     assert quota.quota_shape() is None
+
+
+# ------------------------------------------------------------------ antigravity
+
+# The offline fixture replaces the module attribute. Keep the real function so
+# the subprocess path can be tested.
+AG_REPORTED = quota._ag_reported
+
+AG_USAGE = {
+    "status": "SUCCESS",
+    "command": {"name": "usage", "data": {"groups": [
+        {"name": "Claude and GPT models", "buckets": [
+            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1},
+            {"id": "3p-5h", "window": "5h", "remaining_fraction": 1},
+        ]},
+        {"name": "Gemini Models", "buckets": [
+            {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+             "remaining_fraction": 0.9886, "reset_time": "2026-12-18T13:55:56Z"},
+            {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+             "remaining_fraction": 0.9804, "reset_time": "2026-12-11T18:55:56Z"},
+        ]},
+    ]}},
+}
+AG_CREDITS = {
+    "status": "SUCCESS",
+    "command": {"name": "credits", "data": {
+        "remaining_credits": 1234, "upgrade_uri": "https://antigravity.google/g1-upgrade",
+    }},
+}
+
+
+def ag_windows(answer=AG_USAGE):
+    return quota._ag_windows(quota._ag_data(answer, "usage"))
+
+
+def test_gemini_windows_come_first_then_by_duration():
+    assert [(w.scope, w.name, w.group) for w in ag_windows()] == [
+        ("Gemini", "5h", "session"), ("Gemini", "week", "weekly"),
+        ("Claude/GPT", "5h", "session"), ("Claude/GPT", "week", "weekly"),
+    ]
+
+
+def test_remaining_fraction_becomes_used_percent():
+    five, week, *_ = ag_windows()
+    assert five.used_percent == pytest.approx(1.96)
+    assert week.used_percent == pytest.approx(1.14)
+    assert five.resets_at == quota.iso_epoch("2026-12-11T18:55:56Z")
+
+
+def test_an_unused_bucket_has_no_reset():
+    *_, unused = ag_windows()
+    assert (unused.used_percent, unused.resets_at) == (0.0, None)
+
+
+def test_used_percent_is_clamped():
+    answer = json.loads(json.dumps(AG_USAGE))
+    buckets = answer["command"]["data"]["groups"][1]["buckets"]
+    buckets[0]["remaining_fraction"], buckets[1]["remaining_fraction"] = 1.5, -0.2
+    used = {w.name: w.used_percent for w in ag_windows(answer) if w.scope == "Gemini"}
+    assert used == {"week": 0.0, "5h": 100.0}
+
+
+def test_unknown_window_and_group_keep_their_names():
+    answer = {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+        {"name": "Future Models", "buckets": [{"window": "daily", "remaining_fraction": 0.5}]},
+    ]}}}
+    (window,) = ag_windows(answer)
+    assert (window.name, window.group, window.scope) == ("daily", "daily", "Future Models")
+
+
+@pytest.mark.parametrize("answer", [
+    None, [], "text", {"status": "ERROR", "command": AG_USAGE["command"]},
+    {"status": "SUCCESS"}, {"status": "SUCCESS", "command": {"name": "usage"}},
+    {"status": "SUCCESS", "command": {"name": "credits", "data": {"groups": []}}},
+])
+def test_malformed_usage_answers_have_no_data(answer):
+    assert quota._ag_data(answer, "usage") is None
+
+
+def test_usage_without_groups_has_no_windows():
+    assert quota._ag_windows({"groups": "none"}) is None
+    assert quota._ag_windows({}) is None
+
+
+def test_malformed_buckets_are_skipped():
+    data = {"groups": [{"name": "Gemini Models", "buckets": [
+        "junk", {"window": "5h"}, {"window": "5h", "remaining_fraction": "most"},
+        {"window": "5h", "remaining_fraction": True}, {"window": "5h", "remaining_fraction": 0.5},
+    ]}, "junk"]}
+    assert [w.used_percent for w in quota._ag_windows(data)] == [50.0]
+
+
+def test_credits_are_an_uncapped_balance():
+    data = quota._ag_data(AG_CREDITS, "credits")
+    assert quota._ag_credits(data) == quota.Credits(remaining=1234)
+
+
+@pytest.mark.parametrize("data", [None, {}, {"remaining_credits": "lots"},
+                                  {"remaining_credits": None}, {"remaining_credits": False}])
+def test_missing_or_invalid_credits_are_unknown(data):
+    assert quota._ag_credits(data) is None
+
+
+# ---------------------------------------------------- antigravity subprocesses
+
+FAKE_AGY = """#!/bin/sh
+if [ "$1" = usage ]; then
+    sleep "${AGY_USAGE_DELAY:-0}"; exec cat "$AGY_DIR/usage.json"
+fi
+sleep "${AGY_CREDITS_DELAY:-0}"; exec cat "$AGY_DIR/credits.json"
+"""
+
+
+@pytest.fixture
+def agy(monkeypatch, tmp_path):
+    """Put a scripted ``agy`` first on the PATH. It answers from files in its directory."""
+    home = tmp_path / "agy"
+    home.mkdir()
+    script = home / "agy"
+    script.write_text(FAKE_AGY)
+    script.chmod(0o755)
+    (home / "usage.json").write_text(json.dumps(AG_USAGE))
+    (home / "credits.json").write_text(json.dumps(AG_CREDITS))
+    monkeypatch.setenv("PATH", f"{home}:{os.environ['PATH']}")
+    monkeypatch.setenv("AGY_DIR", str(home))
+    monkeypatch.setattr(quota, "_ag_reported", AG_REPORTED)
+    return home
+
+
+def test_agy_answers_become_a_reading(agy):
+    taken = quota.ag_reading()
+    assert [w.scope for w in taken.windows] == ["Gemini", "Gemini", "Claude/GPT", "Claude/GPT"]
+    assert taken.credits == quota.Credits(remaining=1234)
+    assert taken.spend is None and not taken.pending
+
+
+def test_both_agy_commands_run_together(agy, monkeypatch):
+    monkeypatch.setenv("AGY_USAGE_DELAY", "0.6")
+    monkeypatch.setenv("AGY_CREDITS_DELAY", "0.6")
+    started = time.monotonic()
+    assert quota.ag_reading().credits is not None
+    assert time.monotonic() - started < 1.1, "the commands ran one after the other"
+
+
+def test_failed_credits_keep_the_windows(agy):
+    (agy / "credits.json").unlink()
+    taken = quota.ag_reading()
+    assert len(taken.windows) == 4 and taken.credits is None
+
+
+def test_late_credits_keep_the_windows(agy, monkeypatch):
+    monkeypatch.setattr(quota, "AG_QUOTA_TIMEOUT", 0.5)
+    monkeypatch.setenv("AGY_CREDITS_DELAY", "5")
+    started = time.monotonic()
+    taken = quota.ag_reading()
+    assert time.monotonic() - started < 3, "a late command must be killed at the deadline"
+    assert len(taken.windows) == 4 and taken.credits is None
+
+
+def test_failed_usage_is_a_failed_poll(agy):
+    (agy / "usage.json").write_text(json.dumps({"status": "ERROR"}))
+    assert quota.ag_reading() is None
+    record = json.loads(quota.AG_CACHE.read_text())
+    assert record["at"] is None and record["retry_at"] > time.time()
+
+
+def test_late_usage_is_a_failed_poll(agy, monkeypatch):
+    monkeypatch.setattr(quota, "AG_QUOTA_TIMEOUT", 0.3)
+    monkeypatch.setenv("AGY_USAGE_DELAY", "5")
+    assert quota.ag_reading() is None
+
+
+def test_without_agy_nothing_is_run_or_delayed(monkeypatch):
+    monkeypatch.setattr(quota.shutil, "which", lambda name: None)
+    monkeypatch.setattr(quota, "_ag_reported", lambda: pytest.fail("agy was run"))
+    assert quota.ag_reading() is None
+    assert not quota.AG_CACHE.exists(), "a missing agy is not a failure to back off from"
+
+
+# ------------------------------------------------------ antigravity cache
+
+
+@pytest.fixture
+def ag_polled(monkeypatch):
+    """Count agy polls and answer with the sample payload."""
+    made = []
+    payload = {
+        "usage": quota._ag_data(AG_USAGE, "usage"),
+        "credits": quota._ag_data(AG_CREDITS, "credits"),
+    }
+
+    def reported():
+        made.append(len(made))
+        return quota.Response(payload)
+
+    monkeypatch.setattr(quota.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(quota, "_ag_reported", reported)
+    return made
+
+
+def test_credits_survive_the_cache_round_trip(ag_polled):
+    taken = quota.ag_reading()
+    assert quota._cached(quota.AG_CACHE) == (taken, 0.0, 0.0)
+    assert quota.ag_shape() == taken
+
+
+def test_fresh_antigravity_cache_skips_agy(ag_polled):
+    quota.ag_reading()
+    quota.ag_reading()
+    assert ag_polled == [0]
+
+
+def test_antigravity_failure_backs_off_and_keeps_the_reading(ag_polled, monkeypatch):
+    taken = quota.ag_reading()
+    record = json.loads(quota.AG_CACHE.read_text())
+    quota.AG_CACHE.write_text(json.dumps({**record, "at": record["at"] - quota.QUOTA_TTL}))
+    monkeypatch.setattr(quota, "_ag_reported", lambda: quota.Response())
+    assert quota.ag_reading().windows == taken.windows
+    assert json.loads(quota.AG_CACHE.read_text())["retry_at"] > time.time()
+
+
+def test_the_sources_keep_separate_caches_and_claims(ag_polled, polled):
+    quota.ag_reading()
+    quota.quota_reading()
+    assert ag_polled == [0] and polled == [0]
+    assert quota.CACHE != quota.AG_CACHE
+    assert quota._cached(quota.CACHE)[0].credits is None
+    assert quota._cached(quota.AG_CACHE)[0].spend is None
+
+
+def test_antigravity_claim_outlasts_its_longer_deadline(ag_polled, monkeypatch):
+    lease = quota.AG_CACHE.with_suffix(".lease")
+    lease.parent.mkdir(parents=True, exist_ok=True)
+    lease.touch()
+    stamp = time.time() - quota.QUOTA_TIMEOUT * 2 - 1  # expired for Claude, not for agy
+    os.utime(lease, (stamp, stamp))
+    assert quota.ag_reading() is None and ag_polled == []
+
+
+def test_an_old_cache_without_credits_still_reads(monkeypatch):
+    quota.AG_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    quota.AG_CACHE.write_text(json.dumps({"at": time.time(), "windows": [], "spend": None}))
+    assert quota.ag_shape().credits is None

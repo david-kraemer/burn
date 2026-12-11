@@ -1,16 +1,21 @@
 # burn
 
 `burn` is a terminal user interface (TUI) for monitoring token use in Claude
-Code and Codex.
+Code, Codex, and Google Antigravity (`agy`).
 
 It reads the JSONL transcript files these tools write. It does not
-instrument either tool.
+instrument any of them.
 
 Claude Code does not save quota data in transcript files. `burn` gets this data
 from Anthropic. It uses the OAuth token in the Claude Code login keychain. This
 is the account data shown by `/usage`. Use `--no-remote` to read local files
 only. In this mode, the five-hour meter estimates weighted tokens. Use
 `--limit` to set the allowance for this estimate.
+
+Antigravity does not save quota data in its transcripts either. `burn` runs
+`agy usage --json` and `agy -p /credits --output-format json`, together, at
+most every two minutes. Neither command spends tokens. If `agy` is not on the
+`PATH`, `burn` skips them. `--no-remote` skips them too.
 
 ## Install
 
@@ -52,7 +57,7 @@ Common options:
 
 ```text
 --window <minutes>    History window. The default is 300 minutes.
---source cc|cx        Show Claude Code or Codex only.
+--source cc|cx|ag     Show Claude Code, Codex, or Antigravity only.
 --sort <column>       Select the initial sort column.
 --top <number>        Limit rows in detail views. The default is 15.
 --interval <seconds>  Refresh interval for the live view. The default is 2.
@@ -93,7 +98,7 @@ zone and the time left, for example `Thu Nov 19 05:59 EST  in  3d04h`;
 | `s`, `S` | Change the sort column. |
 | `r` | Reverse the sort order. |
 | `/` | Filter by session, project, model, or agent. Press `Enter` to accept. |
-| `a` | Cycle through both agents, Claude Code, and Codex. |
+| `a` | Cycle through all agents, Claude Code, Codex, and Antigravity. |
 | `+`, `-` | Increase or decrease the time window. |
 | `Space` | Pause or resume sampling. |
 | `c` | Clear the filter, selection, and agent filter. |
@@ -109,8 +114,9 @@ zone and the time left, for example `Thu Nov 19 05:59 EST  in  3d04h`;
 | Claude Code | `~/.claude/projects/*/*.jsonl` | `assistant` records and `message.usage` |
 | Claude Code subagents | `~/.claude/projects/*/<session>/subagents/**/*.jsonl` | the same |
 | Codex | `~/.codex/sessions/Y/M/D/rollout-*.jsonl` | `event_msg` records and `token_count` |
+| Antigravity | `~/.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript_full.jsonl` | `PLANNER_RESPONSE` steps |
 
-The program normalizes both formats into one call record. It reads new data
+The program normalizes every format into one call record. It reads new data
 on each refresh and tracks the last byte read from each transcript.
 
 Claude Code can write several records for one API call. `burn` merges records
@@ -123,6 +129,13 @@ parent session's row. The row's `CTX` and model come from the main thread.
 
 Codex can repeat a `token_count` event without new usage. `burn` counts an
 event only when the running total changes.
+
+Antigravity writes a compact `transcript.jsonl` beside `transcript_full.jsonl`.
+The compact file clips tool outputs near 4 KB, so `burn` reads the full one.
+Its tool results carry no call ID: each `GENERIC` step answers the next
+unanswered tool call of the preceding `PLANNER_RESPONSE`, in order. Its
+transcripts record no working directory, so its project shows as `?`. Its
+session key is the first 12 characters of the conversation directory.
 
 ## Token weight
 
@@ -150,8 +163,8 @@ Claude Code records cost data when a session closes. `burn cost` uses
 sessions whose observed tokens reconcile with that data to calculate an
 effective rate for each model.
 
-Codex transcript records contain token counts but no cost. `burn` therefore
-does not report a Codex dollar amount.
+Codex and Antigravity transcript records contain token counts but no cost.
+`burn` therefore reports no dollar amount for either.
 
 The Claude meter uses reported quota data if available. Values older than 15
 minutes are hidden but their rows are kept, and the first row says how old
@@ -164,6 +177,10 @@ burn --limit 40e6
 
 The value is a five-hour weighted-token allowance. The Codex meter uses the
 percentages recorded by Codex.
+
+The Antigravity meters show the Gemini model group's windows. Other model
+groups (Claude and GPT) appear once they record use. Its credit balance has no
+cap, so `Agy cred` shows the balance with no bar.
 
 ## Limits
 
@@ -207,7 +224,7 @@ async def watch():
 
 | Function | Returns |
 | --- | --- |
-| `async burn_latest(window=300, *, source=None, sort="weight", remote=True)` | One document. Waits up to four seconds for quota data. |
+| `async burn_latest(window=300, *, source=None, sort="weight", remote=True)` | One document. Waits up to ten seconds for quota data. |
 | `async burn_documents(window=300, *, interval=2.0, source=None, sort="weight", remote=True)` | An async generator of documents. Only the first waits for quota data. |
 | `burn_document(snapshot, view)` | The document for a `Snapshot` and `View`. Pure. |
 
@@ -219,38 +236,42 @@ seconds. Percentages run from 0 to 100.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `schema` | int | Document version, currently 1. |
+| `schema` | int | Document version, currently 2. |
 | `at` | float | Sample time. |
 | `window_minutes` | int | History window of `sessions`. |
-| `source` | string or null | Agent filter: `"cc"`, `"cx"`, or null for both. |
-| `quota` | list | Claude quota windows, shortest first. Empty without remote data. |
-| `quota[].name` | string | `"5h"`, `"week"`, or the reported kind. |
-| `quota[].group` | string | `"session"`, `"weekly"`, and so on. |
-| `quota[].used_percent` | float | Share of the window used. |
-| `quota[].resets_at` | float or null | Reset time. |
-| `quota[].scope` | string or null | Model the window applies to, if scoped. |
-| `quota[].active` | bool | True for the window that governs the account. |
-| `quota_at` | float or null | When the quota values were fetched; `at - quota_at` is their age. |
-| `quota_pending` | bool | True when the values are older than 15 minutes and are kept only for their shape; treat them as unknown. |
-| `spend` | object or null | Extra-usage credits: `used`, `cap`, in major currency units. |
-| `codex` | list | Codex quota windows: `used_percent`, `window_minutes`, `resets_at`. |
+| `source` | string or null | Agent filter: `"cc"`, `"cx"`, `"ag"`, or null for all. |
+| `quotas` | object | Quota data by agent key. An agent with no data has no key. Not narrowed by `source`. |
+| `quotas.*.at` | float | When the values were fetched (Codex: when it recorded them); `at - quotas.*.at` is their age. |
+| `quotas.*.pending` | bool | True when the values are older than 15 minutes and are kept only for their shape; treat them as unknown. |
+| `quotas.*.windows` | list | Quota windows: Claude and Codex shortest first; Antigravity Gemini first. |
+| `quotas.*.windows[].name` | string | `"5h"`, `"week"`, a span such as `"7d00h"` (Codex), or the reported kind. |
+| `quotas.*.windows[].group` | string | `"session"`, `"weekly"`, and so on. |
+| `quotas.*.windows[].used_percent` | float | Share of the window used. |
+| `quotas.*.windows[].resets_at` | float or null | Reset time. Null for an unused Antigravity window. |
+| `quotas.*.windows[].scope` | string or null | Model or model group the window applies to, if scoped. |
+| `quotas.*.windows[].active` | bool | True for the window that governs the Claude account. |
+| `quotas.*.spend` | object or null | Claude extra-usage credits: `used`, `cap`, in major currency units. |
+| `quotas.*.credits` | object or null | Antigravity AI credits: `remaining`, an integer with no cap. |
 | `sessions` | list | One row per session and project, sorted by `--sort`, largest first. |
-| `sessions[].source` | string | `"cc"` or `"cx"`. |
+| `sessions[].source` | string | `"cc"`, `"cx"`, or `"ag"`. |
 | `sessions[].session` | string | Session key: the first 12 characters of the session ID. |
 | `sessions[].project` | string | Last component of the working directory. |
 | `sessions[].model` | string | Model of the main thread's latest request. |
 | `sessions[].ctx` | int | Main thread's current context, in tokens. |
-| `sessions[].cache` | float | Percent of cached input read rather than written. |
+| `sessions[].cache` | float | Percent of input tokens read from cache. |
 | `sessions[].think` | int | Reasoning tokens. |
 | `sessions[].weight` | float | Weighted tokens in the window, subagents included. |
 | `sessions[].rate` | float | Weighted tokens per minute over the last five minutes. |
-| `sessions[].cost` | float | Estimated dollars. Zero for Codex. |
+| `sessions[].cost` | float | Estimated dollars. Zero for Codex and Antigravity. |
 | `sessions[].calls` | int | Requests in the window. |
 | `sessions[].first`, `sessions[].last` | float | Times of the first and last request in the window. |
 | `sessions[].fanout` | bool | The session started subagents. |
 
 A session that ran in several directories has one row per project. Sum
 rows by `session` to total a session.
+
+Schema 2 replaced schema 1's `quota`, `quota_at`, `quota_pending`, `spend`,
+and `codex` fields with `quotas`.
 
 ## Requirements
 

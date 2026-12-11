@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from burn import analysis
 from burn.analysis import (
     PROMPT,
@@ -220,3 +222,24 @@ def test_reconcile_counts_subagent_transcripts_against_the_billed_total(tmp_path
                   assistant("m2", 1, isSidechain=True), assistant("m2", 200, isSidechain=True))
     observed, billed, _ = _reconcile(main)
     assert observed == billed == 5.0 * 300
+
+
+@pytest.mark.parametrize("source", ["ag", "cx"])
+def test_hits_count_uncached_input_when_nothing_is_written(call, source):
+    # Antigravity and Codex report no cache writes. Read over read-plus-write
+    # would call any cached read a perfect hit.
+    calls = [call(at=0.0, source=source, usage=Usage(input=100, cache_read=300))]
+    (row,) = snapshot_table(Snapshot(at=10.0, calls=tuple(calls)))
+    assert row.cache == 75.0
+
+
+def test_session_report_hits_count_uncached_input(call):
+    from rich.console import Console
+
+    from burn.views import report_session
+
+    calls = [call(at=0.0, source="ag", session="g1", usage=Usage(input=100, cache_read=300))]
+    console = Console(width=120, force_terminal=False, no_color=True)
+    with console.capture() as captured:
+        console.print(report_session(Snapshot(at=10.0, calls=tuple(calls)), "g1"))
+    assert "75% hits" in captured.get()

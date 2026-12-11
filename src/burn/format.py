@@ -101,7 +101,7 @@ def iso_epoch(text: str | None) -> float | None:
 
 def model_label(model: str) -> str:
     """Remove the vendor prefix and build date from a model name."""
-    for prefix in ("claude-", "gpt-"):
+    for prefix in ("claude-", "gpt-", "gemini-"):
         model = model.removeprefix(prefix)
     return re.sub(r"-\d{8}$", "", model)
 

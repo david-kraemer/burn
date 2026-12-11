@@ -101,9 +101,10 @@ def test_s_cycles_the_sort_column_both_ways(snapshot, call):
     assert press(View(), rows, "S").sort == "session"  # wraps off the front
 
 
-def test_a_cycles_both_agents_then_back(snapshot, call):
+def test_a_cycles_every_agent_then_back(snapshot, call):
     rows = table(snapshot, call)
-    assert [press(View(), rows, *"a" * n).source for n in (1, 2, 3)] == ["cc", "cx", None]
+    cycle = [press(View(), rows, *"a" * n).source for n in (1, 2, 3, 4)]
+    assert cycle == ["cc", "cx", "ag", None]
 
 
 def test_the_window_doubles_and_halves_within_bounds(snapshot, call):

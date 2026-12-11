@@ -1,11 +1,15 @@
-"""Read Claude quota windows from Anthropic.
+"""Read account quota windows for Claude and Antigravity.
 
 Claude Code does not write quota records to transcript files. Its ``/usage``
 view gets quota data from an account endpoint. This module uses the same
 endpoint and OAuth token. Claude Code stores the token in the login keychain.
 Read the token for each request. Do not refresh or replace the token.
 
-The endpoint reports percentages. It does not report a token allowance.
+Antigravity reports its quota through its own CLI: ``agy usage --json`` and
+``agy -p /credits --output-format json``. Neither spends tokens.
+
+Both report percentages. Neither reports a token allowance. Each source has
+its own cache, claim and backoff; the engine that manages them is shared.
 """
 
 from __future__ import annotations
@@ -16,14 +20,17 @@ import http.client
 import json
 import os
 import pathlib
+import shutil
+import signal
 import ssl
 import subprocess
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 
 from .format import iso_epoch
-from .model import Quota, Reading, Spend
+from .model import Credits, Quota, Reading, Spend
 
 __all__ = []
 
@@ -33,10 +40,17 @@ OAUTH_BETA = "oauth-2025-04-20"
 
 QUOTA_TIMEOUT = 4.0  # seconds; the live dashboard must not wait for the network
 
+# Each ``agy`` invocation boots an embedded server for a second or two. The two
+# invocations of one poll run together and share this deadline.
+AG_QUOTA_TIMEOUT = 10.0
+# How long to wait for a killed ``agy`` to release its output pipe.
+REAP_TIMEOUT = 1.0
+
 # Each ``burn --once`` starts a new process. An in-process interval would not
 # limit requests across processes. The cache shares the interval and provides
 # the window shape for the first frame.
 CACHE = pathlib.Path.home() / ".cache" / "burn" / "quota.json"
+AG_CACHE = CACHE.with_name("quota-ag.json")
 
 # Request interval. The cache carries it across processes. The lease stops
 # instances on the same interval from requesting together.
@@ -51,34 +65,42 @@ ORDER = ("session", "weekly", "monthly")
 
 NAMES = {"session": "5h", "weekly_all": "week", "weekly_scoped": "week"}
 
+# Antigravity window keys, as (name, group).
+AG_WINDOWS = {"5h": ("5h", "session"), "weekly": ("week", "weekly")}
+# Antigravity group names, shortened to a scope. Unknown names are kept.
+AG_SCOPES = {"Gemini Models": "Gemini", "Claude and GPT models": "Claude/GPT"}
+# Drawn first: the only scope the TUI always shows.
+AG_PRIMARY = "Gemini"
+
 
 def quota_reading() -> Reading | None:
-    """Return cached or reported quota data.
+    """Return cached or reported Claude quota data.
 
     Return the last window shape if a request fails. Mark its values as
     pending if the data is stale.
     """
-    stored, blocked, _ = _cached()
-    now = time.time()
-    # Draw current data and blocked data as they stand. TTL is shorter than
-    # STALE. Current data is never marked pending.
-    if not _due(stored, blocked, now) or not _leased():
-        return _usable(stored)
-    try:
-        # Another process can save between the check and the claim. Read the
-        # record again under the claim, so its backoff is the shared one.
-        stored, blocked, backoff = _cached()
-        if not _due(stored, blocked, now):
-            return _usable(stored)
-        # Save before the claim drops, so the next claimant reads this answer.
-        return _recorded(_reported(), stored, backoff, now)
-    finally:
-        _release()
+    return _polled(CACHE, QUOTA_TIMEOUT, _reported, _claude_reading)
 
 
 def quota_shape() -> Reading | None:
-    """Return the cached window shape without a network request."""
-    return _usable(_cached()[0])
+    """Return the cached Claude window shape without a network request."""
+    return _usable(_cached(CACHE)[0])
+
+
+def ag_reading() -> Reading | None:
+    """Return cached or reported Antigravity quota data.
+
+    Without ``agy`` on the PATH there is nothing to ask. That is not a failed
+    request: it sets no backoff.
+    """
+    if shutil.which("agy") is None:
+        return None
+    return _polled(AG_CACHE, AG_QUOTA_TIMEOUT, _ag_reported, _ag_reading)
+
+
+def ag_shape() -> Reading | None:
+    """Return the cached Antigravity window shape without running ``agy``."""
+    return _usable(_cached(AG_CACHE)[0])
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -96,6 +118,36 @@ class Response:
 # -------------------------------------------------------------------- internals
 
 
+def _polled(
+    cache: pathlib.Path,
+    timeout: float,
+    reported: Callable[[], Response],
+    taken: Callable[[float, dict], Reading],
+) -> Reading | None:
+    """Return cached data, or request new data if it is due and unclaimed.
+
+    ``reported`` makes one request. ``taken`` converts its payload to a
+    reading. The cache at ``cache`` carries the interval, the claim and the
+    backoff across processes.
+    """
+    stored, blocked, _ = _cached(cache)
+    now = time.time()
+    # Draw current data and blocked data as they stand. TTL is shorter than
+    # STALE. Current data is never marked pending.
+    if not _due(stored, blocked, now) or not _leased(cache, timeout):
+        return _usable(stored)
+    try:
+        # Another process can save between the check and the claim. Read the
+        # record again under the claim, so its backoff is the shared one.
+        stored, blocked, backoff = _cached(cache)
+        if not _due(stored, blocked, now):
+            return _usable(stored)
+        # Save before the claim drops, so the next claimant reads this answer.
+        return _recorded(cache, reported(), taken, stored, backoff, now)
+    finally:
+        _release(cache)
+
+
 def _due(stored: Reading | None, blocked: float, now: float) -> bool:
     """Return true if the data expired and the rate-limit delay ended."""
     return now >= blocked and (stored is None or now - stored.at >= QUOTA_TTL)
@@ -111,7 +163,12 @@ def _usable(stored: Reading | None) -> Reading | None:
 
 
 def _recorded(
-    answer: Response, stored: Reading | None, backoff: float, now: float
+    cache: pathlib.Path,
+    answer: Response,
+    taken: Callable[[float, dict], Reading],
+    stored: Reading | None,
+    backoff: float,
+    now: float,
 ) -> Reading | None:
     """Save one response and return the data to draw.
 
@@ -120,11 +177,15 @@ def _recorded(
     """
     if answer.payload is None:
         delay = _backoff(backoff, answer.retry_after)
-        _save(stored, retry_at=now + delay, backoff=delay)
+        _save(cache, stored, retry_at=now + delay, backoff=delay)
         return _usable(stored)
-    taken = Reading(at=now, windows=_windows(answer.payload), spend=_spend(answer.payload))
-    _save(taken)
-    return taken
+    reading = taken(now, answer.payload)
+    _save(cache, reading)
+    return reading
+
+
+def _claude_reading(now: float, payload: dict) -> Reading:
+    return Reading(at=now, windows=_windows(payload), spend=_spend(payload))
 
 
 def _backoff(last: float, asked: float) -> float:
@@ -247,10 +308,134 @@ def _money(amount: dict) -> float:
     return amount["amount_minor"] / 10 ** amount.get("exponent", 2)
 
 
-def _cached() -> tuple[Reading | None, float, float]:
+def _ag_reported() -> Response:
+    """Run ``agy usage`` and ``agy /credits`` together under one deadline.
+
+    The usage answer decides success. A failed credits answer only leaves the
+    credits unknown; it does not discard valid windows.
+    """
+    deadline = time.monotonic() + AG_QUOTA_TIMEOUT
+    usage = _spawned(["agy", "usage", "--json"])
+    credits = _spawned(["agy", "-p", "/credits", "--output-format", "json"])
+    usage_data = _ag_data(_finished(usage, deadline), "usage")
+    credits_data = _ag_data(_finished(credits, deadline), "credits")
+    if usage_data is None or _ag_windows(usage_data) is None:
+        return Response()
+    return Response(payload={"usage": usage_data, "credits": credits_data})
+
+
+def _ag_reading(now: float, payload: dict) -> Reading:
+    return Reading(
+        at=now,
+        windows=_ag_windows(payload.get("usage") or {}) or (),
+        credits=_ag_credits(payload.get("credits")),
+    )
+
+
+def _spawned(command: list[str]) -> subprocess.Popen[bytes] | None:
+    """Start one ``agy`` command in its own process group. Return None if it cannot start.
+
+    The group lets a late command be killed with every process it started.
+    """
+    try:
+        return subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        return None
+
+
+def _finished(process: subprocess.Popen[bytes] | None, deadline: float) -> object:
+    """Wait for a started command until ``deadline``. Return its parsed JSON, or None.
+
+    Kill a command that misses the deadline, with its group: a child that
+    still holds the output pipe would otherwise keep the wait going.
+    """
+    if process is None:
+        return None
+    try:
+        out, _ = process.communicate(timeout=max(deadline - time.monotonic(), 0.0))
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.communicate(timeout=REAP_TIMEOUT)
+        return None
+    if process.returncode != 0:
+        return None
+    try:
+        return json.loads(out)
+    except ValueError:
+        return None
+
+
+def _ag_data(answer: object, command: str) -> dict | None:
+    """Return the ``data`` object of a successful ``agy`` answer to ``command``."""
+    if not isinstance(answer, dict) or answer.get("status") != "SUCCESS":
+        return None
+    block = answer.get("command")
+    if not isinstance(block, dict) or block.get("name", command) != command:
+        return None
+    data = block.get("data")
+    return data if isinstance(data, dict) else None
+
+
+def _ag_windows(data: dict) -> tuple[Quota, ...] | None:
+    """Convert Antigravity buckets to windows. Return None if there are no groups.
+
+    Keep every bucket. Sort the primary scope first, then by duration.
+    """
+    groups = data.get("groups")
+    if not isinstance(groups, list):
+        return None
+    found = [
+        window
+        for group in groups
+        if isinstance(group, dict)
+        for bucket in group.get("buckets") or ()
+        if isinstance(bucket, dict)
+        and (window := _ag_quota(bucket, str(group.get("name") or "?"))) is not None
+    ]
+    rank = {name: index for index, name in enumerate(ORDER)}
+    return tuple(
+        sorted(found, key=lambda q: (q.scope != AG_PRIMARY, rank.get(q.group, len(ORDER))))
+    )
+
+
+def _ag_quota(bucket: dict, group: str) -> Quota | None:
+    """Convert one bucket. Return None if it reports no remaining fraction."""
+    remaining = bucket.get("remaining_fraction")
+    if isinstance(remaining, bool) or not isinstance(remaining, int | float):
+        return None
+    window = str(bucket.get("window") or "?")
+    name, kind = AG_WINDOWS.get(window, (window, window))
+    return Quota(
+        name=name,
+        group=kind,
+        used_percent=max(0.0, min(100.0, (1.0 - remaining) * 100.0)),
+        resets_at=iso_epoch(bucket.get("reset_time")),
+        scope=AG_SCOPES.get(group, group),
+    )
+
+
+def _ag_credits(data: object) -> Credits | None:
+    """Return the AI-credit balance, or None if it is missing or not a number."""
+    if not isinstance(data, dict):
+        return None
+    remaining = data.get("remaining_credits")
+    if isinstance(remaining, bool) or not isinstance(remaining, int | float):
+        return None
+    return Credits(remaining=int(remaining))
+
+
+def _cached(cache: pathlib.Path) -> tuple[Reading | None, float, float]:
     """Return the last saved reading, the next request time, and the last delay."""
     try:
-        stored = json.loads(CACHE.read_text())
+        stored = json.loads(cache.read_text())
     except (OSError, ValueError):
         return None, 0.0, 0.0  # Request new data for missing or invalid data.
     if not isinstance(stored, dict):
@@ -263,16 +448,21 @@ def _cached() -> tuple[Reading | None, float, float]:
     if not stored.get("at"):
         return None, blocked, backoff  # A request failed before the first reading.
     try:
-        return Reading(
-            at=float(stored["at"]),
-            windows=tuple(Quota(**window) for window in stored["windows"]),
-            spend=Spend(**stored["spend"]) if stored.get("spend") else None,
-        ), blocked, backoff
+        return (
+            Reading(
+                at=float(stored["at"]),
+                windows=tuple(Quota(**window) for window in stored["windows"]),
+                spend=Spend(**stored["spend"]) if stored.get("spend") else None,
+                credits=Credits(**stored["credits"]) if stored.get("credits") else None,
+            ),
+            blocked,
+            backoff,
+        )
     except (ValueError, TypeError, KeyError):
         return None, blocked, backoff
 
 
-def _leased() -> bool:
+def _leased(cache: pathlib.Path, timeout: float) -> bool:
     """Claim the right to make the next request.
 
     Instances started together can read the cache at the same moment. They
@@ -280,10 +470,10 @@ def _leased() -> bool:
     the claim. A claim lasts longer than a request. A claim from a dead
     process expires.
     """
-    lease = CACHE.with_suffix(".lease")
+    lease = cache.with_suffix(".lease")
     try:
         lease.parent.mkdir(parents=True, exist_ok=True)
-        if time.time() - lease.stat().st_mtime < QUOTA_TIMEOUT * 2:
+        if time.time() - lease.stat().st_mtime < timeout * 2:
             return False  # Another instance is part-way through a request.
         lease.unlink(missing_ok=True)  # A process died while holding the claim.
     except OSError:
@@ -297,19 +487,21 @@ def _leased() -> bool:
     return True
 
 
-def _release() -> None:
+def _release(cache: pathlib.Path) -> None:
     """Remove the request claim."""
     with contextlib.suppress(OSError):
-        CACHE.with_suffix(".lease").unlink(missing_ok=True)
+        cache.with_suffix(".lease").unlink(missing_ok=True)
 
 
-def _save(taken: Reading | None, retry_at: float = 0.0, backoff: float = 0.0) -> None:
+def _save(
+    cache: pathlib.Path, taken: Reading | None, retry_at: float = 0.0, backoff: float = 0.0
+) -> None:
     """Save a reading with a temporary file."""
     try:
-        CACHE.parent.mkdir(parents=True, exist_ok=True)
-        scratch = CACHE.with_suffix(f".{os.getpid()}.tmp")
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        scratch = cache.with_suffix(f".{os.getpid()}.tmp")
         scratch.write_text(json.dumps(_record(taken, retry_at, backoff)))
-        scratch.replace(CACHE)
+        scratch.replace(cache)
     except OSError:
         pass  # The cache is optional.
 
@@ -321,11 +513,19 @@ def _record(taken: Reading | None, retry_at: float = 0.0, backoff: float = 0.0) 
     delay that set it, which the next failure doubles.
     """
     if taken is None:
-        return {"at": None, "windows": [], "spend": None, "retry_at": retry_at, "backoff": backoff}
+        return {
+            "at": None,
+            "windows": [],
+            "spend": None,
+            "credits": None,
+            "retry_at": retry_at,
+            "backoff": backoff,
+        }
     return {
         "at": taken.at,
         "windows": [dataclasses.asdict(window) for window in taken.windows],
         "spend": dataclasses.asdict(taken.spend) if taken.spend is not None else None,
+        "credits": dataclasses.asdict(taken.credits) if taken.credits is not None else None,
         "retry_at": retry_at,
         "backoff": backoff,
     }

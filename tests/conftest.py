@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from burn.model import Call, Snapshot, Tooling, Usage
+from burn.model import Call, Reading, Snapshot, Source, Tooling, Usage
 
 
 @pytest.fixture
@@ -19,9 +19,17 @@ def call():
 
 @pytest.fixture
 def snapshot(call):
-    def make(calls=(), tools=(), at=1000.0, gauges=(), reading=None):
-        return Snapshot(at=at, calls=tuple(calls), tools=tuple(tools), gauges=tuple(gauges),
-                        reading=reading)
+    """A Snapshot factory. ``reading`` is Claude's quota data; ``codex`` is a
+    list of Codex windows, read at ``at``. Both add to ``quotas``."""
+
+    def make(calls=(), tools=(), at=1000.0, quotas=None, *, reading=None, codex=()):
+        held = dict(quotas or {})
+        if reading is not None:
+            held[Source.CLAUDE] = reading
+        if codex:
+            held[Source.CODEX] = Reading(at=at, windows=tuple(codex))
+        ordered = {source: held[source] for source in Source if source in held}
+        return Snapshot(at=at, calls=tuple(calls), tools=tuple(tools), quotas=ordered)
 
     return make
 
@@ -54,11 +62,14 @@ def free_rates(monkeypatch, tmp_path):
 
 @pytest.fixture(autouse=True)
 def offline(monkeypatch, tmp_path):
-    """Prevent tests from accessing the usage endpoint or quota cache.
+    """Prevent tests from accessing the usage endpoint, ``agy``, or a quota cache.
 
-    Stub ``_reported``, not ``_token``. Token tests stub the subprocess.
+    Stub ``_reported`` and ``_ag_reported``, not ``_token`` or ``_spawned``.
+    Their tests stub the subprocess.
     """
     from burn import quota
 
     monkeypatch.setattr(quota, "_reported", lambda: quota.Response())
+    monkeypatch.setattr(quota, "_ag_reported", lambda: quota.Response())
     monkeypatch.setattr(quota, "CACHE", tmp_path / "quota.json")
+    monkeypatch.setattr(quota, "AG_CACHE", tmp_path / "quota-ag.json")

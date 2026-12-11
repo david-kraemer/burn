@@ -4,7 +4,7 @@ import pytest
 from rich.console import Console
 
 from burn.cli import VIEWS, _parser, _render, main
-from burn.model import Gauge, Snapshot, Usage
+from burn.model import Quota, Reading, Snapshot, Source, Usage
 from burn.state import View
 
 
@@ -26,7 +26,7 @@ def busy(snapshot, call, tool):
                  usage=Usage(5, 0, 90, 1)),
         ],
         tools=[tool(955.0, "Bash", session="aaa")],
-        gauges=[Gauge(12.0, 10080, None)],
+        quotas={Source.CODEX: Reading(at=990.0, windows=(Quota("7d00h", "weekly", 12.0),))},
     )
 
 
@@ -95,7 +95,7 @@ def test_json_document_lists_one_row_per_session(busy):
 
     doc = burn_document(busy, View(window=60))
     assert {row["session"] for row in doc["sessions"]} == {"aaa", "bbb"}
-    assert doc["quota"] == [] and doc["spend"] is None
+    assert list(doc["quotas"]) == ["cx"]
 
 
 # --------------------------------------------------------- programmatic output

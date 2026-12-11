@@ -48,7 +48,7 @@ HELP_TEXT = (
     ("s  S", "cycle the sort column forwards / backwards"),
     ("r", "reverse the sort order"),
     ("/", "filter by session, project, model or agent; ↵ accepts, esc clears"),
-    ("a", "cycle agent: both → claude → codex"),
+    ("a", "cycle agent: all → claude → codex → antigravity"),
     ("+  -", "widen / narrow the time window"),
     ("space", "pause and resume sampling"),
     ("c", "clear the filter, zoom and agent selection"),

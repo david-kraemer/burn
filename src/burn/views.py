@@ -113,7 +113,7 @@ def report_session(snapshot: Snapshot, target: str | None) -> RenderableType:
         return Text(f"No calls for session {target!r} in this window.", style="dim")
 
     total = sum((c.usage for c in items), Usage())
-    hit = 100 * total.cache_read / max(total.cache_read + total.cache_write, 1)
+    hit = 100 * total.cache_read / max(total.prefix, 1)
     money = sum(call_dollars(c) for c in items)
     # Context belongs to the main thread; subagent requests have their own.
     own = [c for c in items if not c.sidechain] or items
@@ -129,8 +129,13 @@ def report_session(snapshot: Snapshot, target: str | None) -> RenderableType:
         ("context", f"{number_quantity(own[-1].prefix)} now, peak {number_quantity(peak)}"),
         ("cache", f"{hit:.0f}% hits, {number_quantity(total.cache_write)} re-created"),
         ("thinking", number_quantity(sum(c.thinking for c in items))),
-        ("models", ", ".join(f"{m} {number_quantity(w)}" for m, w in
-                             sorted(models.items(), key=lambda kv: -kv[1]))),
+        (
+            "models",
+            ", ".join(
+                f"{m} {number_quantity(w)}"
+                for m, w in sorted(models.items(), key=lambda kv: -kv[1])
+            ),
+        ),
     ]
     if collapses := calls_compactions(own):
         facts.append(("compactions", f"{collapses} (context discarded and rebuilt)"))
@@ -180,8 +185,8 @@ def report_cost(snapshot: Snapshot, window: int) -> RenderableType:
         Text("Effective rates", style="bold"),
         Text(
             "Rates use Claude cost-state records and observed weighted tokens.\n"
-            "Only sessions with matching totals are used. Codex records no cost;\n"
-            "its rows show tokens only.",
+            "Only sessions with matching totals are used. Neither Codex nor\n"
+            "Antigravity records cost; their rows show tokens only.",
             style="dim",
         ),
         Text(""),
@@ -199,23 +204,42 @@ def report_waste(snapshot: Snapshot) -> RenderableType:
     if not summary.total:
         return Text("No cache re-creation in this window.", style="dim")
 
-    facts = widget_grid([
-        ("re-created after idle",
-         f"{number_quantity(summary.idle_tokens)} over {summary.idle_events} resumes"),
-        ("re-created in flow", f"{number_quantity(summary.churn_tokens)} (new turns, unavoidable)"),
-        ("idle premium", f"{number_quantity(summary.premium)} weighted tokens, "
-                         f"~${summary.premium * rates_blended():.2f}"),
-        ("", Text(f"{100 * summary.idle_tokens / summary.total:.0f}% of all cache creation "
-                  f"followed a gap longer than {seconds_span(CACHE_TTL)}", style="dim")),
-    ])
+    facts = widget_grid(
+        [
+            (
+                "re-created after idle",
+                f"{number_quantity(summary.idle_tokens)} over {summary.idle_events} resumes",
+            ),
+            (
+                "re-created in flow",
+                f"{number_quantity(summary.churn_tokens)} (new turns, unavoidable)",
+            ),
+            (
+                "idle premium",
+                f"{number_quantity(summary.premium)} weighted tokens, "
+                f"~${summary.premium * rates_blended():.2f}",
+            ),
+            (
+                "",
+                Text(
+                    f"{100 * summary.idle_tokens / summary.total:.0f}% of all cache creation "
+                    f"followed a gap longer than {seconds_span(CACHE_TTL)}",
+                    style="dim",
+                ),
+            ),
+        ]
+    )
 
     tiers = widget_columns(
         [("SESSION", 12)], [("5m TIER", 9), ("1h TIER", 9), ("IDLE RESUMES", 13)]
     )
     grouped = calls_sessions(snapshot.calls)
     ranked = sorted(
-        ((name, items) for name, items in grouped.items()
-         if any(c.usage.cache_write for c in items)),
+        (
+            (name, items)
+            for name, items in grouped.items()
+            if any(c.usage.cache_write for c in items)
+        ),
         key=lambda kv: -sum(c.usage.cache_write for c in kv[1]),
     )
     for name, items in ranked[:10]:

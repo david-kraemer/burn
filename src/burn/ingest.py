@@ -1,31 +1,33 @@
-"""Read and parse the Claude Code and Codex transcript trees."""
+"""Read and parse the Claude Code, Codex and Antigravity transcript trees."""
 
 from __future__ import annotations
 
 import asyncio
+import collections
 import dataclasses
 import json
 import pathlib
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 
-from .format import id_short, iso_epoch
+from .format import id_short, iso_epoch, seconds_span
 from .model import (
     FANOUT_TOOLS,
     Call,
-    Gauge,
+    Quota,
     Reading,
     Snapshot,
     Source,
     Tooling,
     Usage,
 )
-from .quota import QUOTA_TTL, quota_reading, quota_shape
+from .quota import QUOTA_TTL, ag_reading, ag_shape, quota_reading, quota_shape
 
 __all__ = ["Tailer"]
 
 CLAUDE_ROOT = pathlib.Path.home() / ".claude" / "projects"
 CODEX_ROOT = pathlib.Path.home() / ".codex" / "sessions"
+AG_ROOT = pathlib.Path.home() / ".gemini" / "antigravity-cli" / "brain"
 
 # Claude Code writes each subagent's conversation to its own file under the
 # parent session's directory (``<session>/subagents/[workflows/<id>/]agent-*``).
@@ -37,7 +39,13 @@ TREES = (
     (CLAUDE_ROOT, Source.CLAUDE, "*/*.jsonl"),
     (CLAUDE_ROOT, Source.CLAUDE, SUBAGENTS),
     (CODEX_ROOT, Source.CODEX, "*/*/*/rollout-*.jsonl"),
+    # The full transcript, not transcript.jsonl: that one clips tool outputs
+    # near 4 KB, which would understate tool sizes.
+    (AG_ROOT, Source.ANTIGRAVITY, "*/.system_generated/logs/transcript_full.jsonl"),
 )
+
+# Codex windows up to this length are short-term limits; longer ones are weekly.
+SESSION_MINUTES = 360
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -47,8 +55,9 @@ class Fragment:
     calls: tuple[tuple[str, Call], ...] = ()
     fanout: tuple[str, ...] = ()
     tools: tuple[Tooling, ...] = ()
-    gauges: tuple[Gauge, ...] = ()
-    gauges_at: str = ""
+    # Codex rate-limit windows and the timestamp of the event that held them.
+    limits: tuple[Quota, ...] = ()
+    limits_at: str = ""
 
 
 @dataclasses.dataclass(slots=True)
@@ -63,10 +72,13 @@ class Carry:
     # Codex's running total at its last token_count event. Codex repeats the
     # event with an unchanged total; only a change is a new request.
     total: dict | None = None
+    # Antigravity tool names awaiting results. Results carry no call id; they
+    # follow their request in order, one per call.
+    queue: collections.deque[str] = dataclasses.field(default_factory=collections.deque)
 
 
 class Tailer:
-    """Incremental reader over both transcript trees."""
+    """Incremental reader over every transcript tree."""
 
     def __init__(self, remote: bool = True) -> None:
         self._offsets: dict[pathlib.Path, int] = {}
@@ -75,12 +87,13 @@ class Tailer:
         self._tools: list[Tooling] = []
         # Calls and tools older than this were forgotten; every later one is held.
         self._cutoff = 0.0
-        self._gauges: tuple[Gauge, ...] = ()
-        self._gauges_at = ""
+        self._limits: tuple[Quota, ...] = ()
+        self._limits_at = ""
         self._remote = remote
-        self._reading: Reading | None = None
-        self._polling: asyncio.Task[Reading | None] | None = None
-        self._polled = 0.0
+        # Requested quota data, per agent with a remote source.
+        self._readings: dict[Source, Reading] = {}
+        self._polling: dict[Source, asyncio.Task[Reading | None]] = {}
+        self._polled: dict[Source, float] = {}
 
     async def sample(self, window: int, settle: float = 0.0) -> Snapshot:
         """Read new records and return a snapshot.
@@ -99,8 +112,8 @@ class Tailer:
         for path, offset, fragment in await asyncio.to_thread(self._read, horizon):
             self._offsets[path] = offset
             self._absorb(fragment)
-        if settle and self._polling is not None:
-            await asyncio.wait({self._polling}, timeout=settle)
+        if settle and self._polling:
+            await asyncio.wait(set(self._polling.values()), timeout=settle)
             self._collect()
         # Retain double the window, so one widen ("+") needs no re-read.
         self._forget(now - span * 2)
@@ -108,40 +121,52 @@ class Tailer:
             at=now,
             calls=tuple(sorted(self._calls.values(), key=lambda c: c.at)),
             tools=tuple(sorted(self._tools, key=lambda t: t.at)),
-            gauges=self._gauges,
-            reading=self._reading,
+            quotas=self._quotas(now),
         )
 
     def close(self) -> None:
-        """Cancel an active quota poll."""
-        if self._polling is not None:
-            self._polling.cancel()
-            self._polling = None
+        """Cancel every active quota poll."""
+        for task in self._polling.values():
+            task.cancel()
+        self._polling.clear()
+
+    def _quotas(self, now: float) -> dict[Source, Reading]:
+        """Return every agent's quota data, in agent order."""
+        held = dict(self._readings)
+        if self._limits:
+            held[Source.CODEX] = Reading(at=iso_epoch(self._limits_at) or now, windows=self._limits)
+        return {source: held[source] for source in Source if source in held}
 
     def _poll(self, now: float) -> None:
-        """Start or collect a quota poll without waiting for it."""
+        """Start or collect quota polls without waiting for them."""
         self._collect()
-        # Quota data comes from the network: poll it at the cache interval, less
-        # often than transcripts, and off the frame's critical path.
-        if not self._remote or self._polling is not None or now - self._polled < QUOTA_TTL:
+        if not self._remote:
             return
-        if self._reading is None:
-            # Set the meter height from the cached window shape before the
-            # first request. Add the values when the request completes.
-            self._reading = quota_shape()
-        self._polled = now
-        self._polling = asyncio.create_task(asyncio.to_thread(quota_reading))
+        # Quota data comes from the network or a subprocess: poll it at the
+        # cache interval, less often than transcripts, off the frame's
+        # critical path, and for each source on its own schedule.
+        for source, reading, shape in _remote_quotas():
+            if source in self._polling or now - self._polled.get(source, 0.0) < QUOTA_TTL:
+                continue
+            if source not in self._readings and (cached := shape()) is not None:
+                # Set the meter height from the cached window shape before the
+                # first request. Add the values when the request completes.
+                self._readings[source] = cached
+            self._polled[source] = now
+            self._polling[source] = asyncio.create_task(asyncio.to_thread(reading))
 
     def _collect(self) -> None:
-        """Store a completed quota poll. Keep the last good reading on failure."""
-        if self._polling is None or not self._polling.done():
-            return
-        task, self._polling = self._polling, None
-        if task.cancelled() or task.exception() is not None:
-            return
-        # Keep the previous reading after a request failure. A failed request
-        # does not prove that quota data is unknown.
-        self._reading = task.result() or self._reading
+        """Store completed quota polls. Keep the last good reading on failure."""
+        for source, task in list(self._polling.items()):
+            if not task.done():
+                continue
+            del self._polling[source]
+            if task.cancelled() or task.exception() is not None:
+                continue
+            # Keep the previous reading after a request failure. A failed
+            # request does not prove that quota data is unknown.
+            if (taken := task.result()) is not None:
+                self._readings[source] = taken
 
     def _read(self, horizon: float) -> list[tuple[pathlib.Path, int, Fragment]]:
         found = []
@@ -158,7 +183,14 @@ class Tailer:
 
     def _carry_for(self, path: pathlib.Path, source: str) -> Carry:
         if path not in self._carry:
-            seed = Carry(session=id_short(path.stem[-36:])) if source == Source.CODEX else Carry()
+            match source:
+                case Source.CODEX:
+                    seed = Carry(session=id_short(path.stem[-36:]))
+                case Source.ANTIGRAVITY:
+                    # brain/<conversation>/.system_generated/logs/transcript_full.jsonl
+                    seed = Carry(session=id_short(path.parents[2].name))
+                case _:
+                    seed = Carry()
             self._carry[path] = seed
         return self._carry[path]
 
@@ -170,8 +202,8 @@ class Tailer:
             if (call := self._calls.get(tag)) and not call.fanout:
                 self._calls[tag] = dataclasses.replace(call, fanout=True)
         self._tools.extend(fragment.tools)
-        if fragment.gauges and fragment.gauges_at > self._gauges_at:
-            self._gauges, self._gauges_at = fragment.gauges, fragment.gauges_at
+        if fragment.limits and fragment.limits_at > self._limits_at:
+            self._limits, self._limits_at = fragment.limits, fragment.limits_at
 
     def _forget(self, cutoff: float) -> None:
         self._calls = {tag: c for tag, c in self._calls.items() if c.at >= cutoff}
@@ -211,9 +243,28 @@ def transcript_records(path: pathlib.Path) -> Iterator[dict]:
 # -------------------------------------------------------------------- internals
 
 
+def _remote_quotas() -> tuple[
+    tuple[Source, Callable[[], Reading | None], Callable[[], Reading | None]], ...
+]:
+    """Return each remote quota source with its request and its cached shape.
+
+    Built at call time, so the functions are the module's current ones.
+    """
+    return (
+        (Source.CLAUDE, quota_reading, quota_shape),
+        (Source.ANTIGRAVITY, ag_reading, ag_shape),
+    )
+
+
 def _parse(lines: Iterable[str], source: str, carry: Carry) -> Fragment:
     """Parse one batch of appended lines."""
-    reader = _read_claude if source == Source.CLAUDE else _read_codex
+    match source:
+        case Source.CLAUDE:
+            reader = _read_claude
+        case Source.ANTIGRAVITY:
+            reader = _read_antigravity
+        case _:
+            reader = _read_codex
     return reader(_decode(lines), carry)
 
 
@@ -300,8 +351,8 @@ def _read_codex(records: Iterable[dict], carry: Carry) -> Fragment:
     """Parse Codex ``token_count`` events."""
     calls: list[tuple[str, Call]] = []
     tools: list[Tooling] = []
-    gauges: tuple[Gauge, ...] = ()
-    gauges_at = ""
+    limits: tuple[Quota, ...] = ()
+    limits_at = ""
 
     for record in records:
         payload = record.get("payload") or {}
@@ -322,13 +373,11 @@ def _read_codex(records: Iterable[dict], carry: Carry) -> Fragment:
                     carry.prompt = payload.get("message") or carry.prompt
                 elif payload.get("type") == "token_count":
                     stamp = record.get("timestamp") or ""
-                    if (reported := payload.get("rate_limits")) and stamp > gauges_at:
-                        gauges, gauges_at = _codex_gauges(reported), stamp
+                    if (reported := payload.get("rate_limits")) and stamp > limits_at:
+                        limits, limits_at = _codex_limits(reported), stamp
                     if entry := _codex_call(payload, at, stamp, carry):
                         calls.append(entry)
-    return Fragment(
-        calls=tuple(calls), tools=tuple(tools), gauges=gauges, gauges_at=gauges_at
-    )
+    return Fragment(calls=tuple(calls), tools=tuple(tools), limits=limits, limits_at=limits_at)
 
 
 def _codex_results(payload: dict, at: float, carry: Carry) -> Iterator[Tooling]:
@@ -373,20 +422,88 @@ def _codex_call(payload: dict, at: float, stamp: str, carry: Carry) -> tuple[str
     )
 
 
-def _codex_gauges(reported: dict) -> tuple[Gauge, ...]:
-    """Parse and sort Codex quota windows by length."""
+def _codex_limits(reported: dict) -> tuple[Quota, ...]:
+    """Parse Codex quota windows and sort them by length.
+
+    Name each by its length, not its key: "primary" has held the weekly window.
+    """
     found = []
-    for name in ("primary", "secondary"):
-        gauge = reported.get(name)
-        if gauge:
-            found.append(
-                Gauge(
-                    used_percent=gauge.get("used_percent") or 0.0,
-                    window_minutes=gauge.get("window_minutes") or 0,
-                    resets_at=gauge.get("resets_at"),
-                )
+    for key in ("primary", "secondary"):
+        limit = reported.get(key)
+        if limit:
+            minutes = limit.get("window_minutes") or 0
+            window = Quota(
+                name=seconds_span(minutes * 60),
+                group="session" if minutes <= SESSION_MINUTES else "weekly",
+                used_percent=float(limit.get("used_percent") or 0.0),
+                resets_at=limit.get("resets_at"),
             )
-    return tuple(sorted(found, key=lambda g: g.window_minutes))
+            found.append((minutes, window))
+    return tuple(window for _, window in sorted(found, key=lambda pair: pair[0]))
+
+
+def _read_antigravity(records: Iterable[dict], carry: Carry) -> Fragment:
+    """Parse Antigravity steps: user input, model calls, and tool results."""
+    calls: list[tuple[str, Call]] = []
+    fanout: list[str] = []
+    tools: list[Tooling] = []
+
+    for record in records:
+        at = iso_epoch(record.get("created_at"))
+        match record.get("type"):
+            case "USER_INPUT":
+                carry.prompt = _ag_prompt(record.get("content") or "") or carry.prompt
+                # An interrupted turn can leave calls without results. Its
+                # leftovers must not take the next turn's results.
+                carry.queue.clear()
+            case "PLANNER_RESPONSE":
+                model = record.get("model")
+                if record.get("status") != "DONE" or at is None or not model:
+                    continue
+                names = [
+                    str(tc.get("name") or "?")
+                    for tc in record.get("tool_calls") or ()
+                    if isinstance(tc, dict)
+                ]
+                carry.queue.extend(names)
+                tag = f"ag|{carry.session}|{record.get('step_index')}"
+                if any(name in FANOUT_TOOLS for name in names):
+                    fanout.append(tag)
+                calls.append(
+                    (
+                        tag,
+                        Call(
+                            at=at,
+                            source=Source.ANTIGRAVITY,
+                            session=carry.session,
+                            # The transcript records no working directory.
+                            project="?",
+                            model=model,
+                            # input_tokens excludes cached tokens; nothing is
+                            # reported as written to cache.
+                            usage=Usage(
+                                input=record.get("input_tokens") or 0,
+                                cache_read=record.get("cache_read_tokens") or 0,
+                                output=record.get("output_tokens") or 0,
+                            ),
+                            prompt=carry.prompt,
+                        ),
+                    )
+                )
+            case "GENERIC":
+                if carry.queue:
+                    name = carry.queue.popleft()
+                    size = len(record.get("content") or "")
+                    tools.append(Tooling(at or 0.0, carry.session, name, size))
+    return Fragment(calls=tuple(calls), fanout=tuple(fanout), tools=tuple(tools))
+
+
+def _ag_prompt(content: str) -> str:
+    """Return the user's text from an Antigravity input, without its wrapper."""
+    opening, closing = "<USER_REQUEST>", "</USER_REQUEST>"
+    if opening in content:
+        return content.split(opening, 1)[1].split(closing, 1)[0].strip()
+    return content.split("<ADDITIONAL_METADATA>", 1)[0].strip()
 
 
 def _blocks(message: dict) -> Iterator[dict]:

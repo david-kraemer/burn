@@ -27,12 +27,11 @@ from collections.abc import Callable
 
 from rich.console import Console, RenderableType
 
-from .api import burn_documents, burn_latest
+from .api import SETTLE, burn_documents, burn_latest
 from .app import console_monitor
 from .dashboard import snapshot_dashboard
 from .ingest import Tailer
 from .model import Snapshot, Source
-from .quota import QUOTA_TIMEOUT
 from .state import SORTS, View
 from .views import (
     report_audit,
@@ -53,11 +52,31 @@ PLAIN_WIDTH = 200
 PLAIN_HEIGHT = 10_000
 
 # One ASCII character per glyph, so rendered columns keep their alignment.
-ASCII = str.maketrans({
-    "▁": "_", "▂": ".", "▃": ":", "▄": "~", "▅": "=", "▆": "+", "▇": "*", "█": "#",
-    "░": ".", "·": "-", "▸": ">", "⑂": "*", "▲": "^", "▼": "v", "▏": "|",
-    "→": ">", "↑": "^", "↓": "v", "↵": "<", "…": "~", "—": "-",
-})
+ASCII = str.maketrans(
+    {
+        "▁": "_",
+        "▂": ".",
+        "▃": ":",
+        "▄": "~",
+        "▅": "=",
+        "▆": "+",
+        "▇": "*",
+        "█": "#",
+        "░": ".",
+        "·": "-",
+        "▸": ">",
+        "⑂": "*",
+        "▲": "^",
+        "▼": "v",
+        "▏": "|",
+        "→": ">",
+        "↑": "^",
+        "↓": "v",
+        "↵": "<",
+        "…": "~",
+        "—": "-",
+    }
+)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -161,9 +180,7 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="read local transcripts; skip the quota request",
     )
-    spec.add_argument(
-        "--source", choices=[s.value for s in Source], help="show one agent only"
-    )
+    spec.add_argument("--source", choices=[s.value for s in Source], help="show one agent only")
     spec.add_argument(
         "--json", action="store_true", help="print one snapshot as JSON for other programs"
     )
@@ -195,7 +212,7 @@ async def _report(args: argparse.Namespace, view: View) -> None:
     remote = args.view == LIVE and not args.no_remote
     # A one-shot view has no later frame. If remote quota is enabled, wait for
     # the request.
-    settle = QUOTA_TIMEOUT if remote else 0.0
+    settle = SETTLE if remote else 0.0
     snapshot = await Tailer(remote=remote).sample(args.window, settle=settle)
     if _plain_wanted(args):
         sys.stdout.write(_plain(_render(args, view, snapshot, PLAIN_HEIGHT)))
@@ -207,8 +224,12 @@ async def _report(args: argparse.Namespace, view: View) -> None:
 def _plain(renderable: RenderableType) -> str:
     """Render as ASCII text with no escape codes and no trailing blanks."""
     console = Console(
-        file=io.StringIO(), width=PLAIN_WIDTH, color_system=None, force_terminal=False,
-        highlight=False, emoji=False,
+        file=io.StringIO(),
+        width=PLAIN_WIDTH,
+        color_system=None,
+        force_terminal=False,
+        highlight=False,
+        emoji=False,
     )
     with console.capture() as captured:
         console.print(renderable)

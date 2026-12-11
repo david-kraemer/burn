@@ -20,7 +20,8 @@ from .format import (
     text_trim,
 )
 from .keys import BINDINGS, HELP_TEXT
-from .model import BLOCK, Quota, Row, Snapshot, Source, Spend
+from .model import BLOCK, Credits, Quota, Reading, Row, Snapshot, Source, Spend
+from .quota import AG_PRIMARY
 from .state import SORTS, Panel, View, table_viewport, view_cursor, view_rows
 from .views import report_tools, report_turns
 from .widgets import widget_meter
@@ -35,7 +36,11 @@ ZOOM_LINES = 13
 # meters separately. The number of windows can change.
 CHROME = 10
 
-AGENT_STYLE = {Source.CLAUDE: "cyan", Source.CODEX: "magenta"}
+AGENT_STYLE = {Source.CLAUDE: "cyan", Source.CODEX: "magenta", Source.ANTIGRAVITY: "bright_blue"}
+# Meter labels start with these. Every label is LABEL_WIDTH wide, so the
+# brackets of every agent's meters line up.
+AGENT_PREFIX = {Source.CLAUDE: "Claude ", Source.CODEX: "Codex ", Source.ANTIGRAVITY: "Gemini "}
+LABEL_WIDTH = 12
 FRESH = 20  # a session first seen this recently is highlighted
 IDLE = 120  # a session silent this long is dimmed
 
@@ -97,26 +102,76 @@ def _masthead(snapshot: Snapshot, view: View, table: list[Row]) -> Text:
 
 
 def _meters(snapshot: Snapshot, view: View) -> list[Text]:
-    """Render one bracket meter per quota window."""
-    return [*_claude_meters(snapshot, view), *_codex_meters(snapshot)]
+    """Render one bracket meter per quota window, for every agent.
+
+    Quota is account-wide, so the agent filter does not narrow the meters.
+    """
+    return [*_claude_meters(snapshot, view), *_codex_meters(snapshot), *_ag_meters(snapshot)]
 
 
 def _claude_meters(snapshot: Snapshot, view: View) -> list[Text]:
     """Render Claude quota windows and extra-usage credits."""
-    reading = snapshot.reading
+    reading = snapshot.quotas.get(Source.CLAUDE)
     if reading is None:
         return [_local_meter(snapshot, view)]
-    drawn = [_quota_meter(window, snapshot.at, reading.pending) for window in reading.windows]
+    drawn = [
+        _quota_meter(Source.CLAUDE, window, snapshot.at, reading.pending)
+        for window in reading.windows
+    ]
     if reading.spend is not None:
-        drawn.append(_credit_meter(reading.spend, reading.pending))
+        drawn.append(_spend_meter(reading.spend, reading.pending))
+    return _aged(drawn, reading, snapshot.at) or [_local_meter(snapshot, view)]
+
+
+def _codex_meters(snapshot: Snapshot) -> list[Text]:
+    """Render Codex quota windows from shortest to longest."""
+    reading = snapshot.quotas.get(Source.CODEX)
+    if reading is None or not reading.windows:
+        return [Text.assemble(("Codex     ", "magenta"), ("  no rate-limit event seen", "dim"))]
+    drawn = [
+        _quota_meter(Source.CODEX, window, snapshot.at, reading.pending)
+        for window in reading.windows
+    ]
+    return _aged(drawn, reading, snapshot.at)
+
+
+def _ag_meters(snapshot: Snapshot) -> list[Text]:
+    """Render Antigravity quota windows and its credit balance.
+
+    Always draw the primary scope. Draw another scope's window once it has
+    been used, so an idle model group costs no rows. With no quota data, say
+    so if Antigravity sessions are present; otherwise draw nothing.
+    """
+    style = AGENT_STYLE[Source.ANTIGRAVITY]
+    reading = snapshot.quotas.get(Source.ANTIGRAVITY)
+    if reading is None:
+        if any(c.source == Source.ANTIGRAVITY for c in snapshot.calls):
+            return [Text.assemble(("Agy       ", style), ("  no quota data", "dim"))]
+        return []
+    drawn = [
+        _quota_meter(Source.ANTIGRAVITY, window, snapshot.at, reading.pending)
+        for window in reading.windows
+        if window.scope == AG_PRIMARY or not _untouched(window)
+    ]
+    if reading.credits is not None:
+        drawn.append(_balance_meter(reading.credits, reading.pending))
+    return _aged(drawn, reading, snapshot.at)
+
+
+def _aged(drawn: list[Text], reading: Reading, now: float) -> list[Text]:
+    """Say once how old withheld values are, so a stalled poll shows."""
     if reading.pending and drawn:
-        # Say once how old the withheld values are, so a stalled poll shows.
-        drawn[0].append(f"  as of {seconds_span(snapshot.at - reading.at)} ago", style="dim")
-    return drawn or [_local_meter(snapshot, view)]
+        drawn[0].append(f"  as of {seconds_span(now - reading.at)} ago", style="dim")
+    return drawn
 
 
-def _quota_meter(window: Quota, now: float, unread: bool = False) -> Text:
-    """Render one Anthropic quota window.
+def _label(source: Source, name: str) -> tuple[str, str]:
+    """Return a meter's fixed-width label and its agent's style."""
+    return (f"{AGENT_PREFIX[source]}{name}".ljust(LABEL_WIDTH)[:LABEL_WIDTH], AGENT_STYLE[source])
+
+
+def _quota_meter(source: Source, window: Quota, now: float, unread: bool = False) -> Text:
+    """Render one quota window.
 
     If a window is pending, keep its row and width. Show no value until the
     request completes. The reset columns are fixed-width; the scope and the
@@ -124,33 +179,47 @@ def _quota_meter(window: Quota, now: float, unread: bool = False) -> Text:
     """
     if unread:
         return Text.assemble(
-            (f"Claude {window.name:<5.5}", "cyan"),
+            _label(source, window.name),
             widget_meter(0.0, METER_WIDTH, "dim"),
             (UNREAD, "dim"),
             (f"  {window.scope}", "dim") if window.scope else "",
         )
     return Text.assemble(
-        (f"Claude {window.name:<5.5}", "cyan"),
+        _label(source, window.name),
         widget_meter(window.used_percent / 100, METER_WIDTH),
         f" {window.used_percent:5.1f}%",
-        (_reset(window.resets_at, now), "dim"),
+        (_idle(now) if _untouched(window) else _reset(window.resets_at, now), "dim"),
         (f"  {window.scope}", "dim") if window.scope else "",
         ("  governing", "yellow") if window.active else "",
     )
 
 
-def _credit_meter(credits: Spend, unread: bool = False) -> Text:
-    """Render extra-usage credits used against their cap."""
+def _spend_meter(credits: Spend, unread: bool = False) -> Text:
+    """Render Claude's extra-usage credits used against their cap."""
     if unread:
         return Text.assemble(
-            ("Claude cred ", "cyan"), widget_meter(0.0, METER_WIDTH, "dim"), (UNREAD, "dim")
+            _label(Source.CLAUDE, "cred"), widget_meter(0.0, METER_WIDTH, "dim"), (UNREAD, "dim")
         )
     used = credits.used_percent
     return Text.assemble(
-        ("Claude cred ", "cyan"),
+        _label(Source.CLAUDE, "cred"),
         widget_meter(used / 100, METER_WIDTH),
         f" {used:5.1f}%",
         (f"  ${credits.used:,.2f} of ${credits.cap:,.2f}", "dim"),
+    )
+
+
+def _balance_meter(credits: Credits, unread: bool = False) -> Text:
+    """Render Antigravity's credit balance. It has no cap, so it has no bar."""
+    if unread:
+        return Text.assemble(
+            _label(Source.ANTIGRAVITY, "cred"),
+            widget_meter(0.0, METER_WIDTH, "dim"),
+            (UNREAD, "dim"),
+        )
+    return Text.assemble(
+        _label(Source.ANTIGRAVITY, "cred"),
+        (f"{credits.remaining:,} remaining", "" if credits.remaining else "dim"),
     )
 
 
@@ -185,21 +254,6 @@ def _local_meter(snapshot: Snapshot, view: View) -> Text:
         (f"  ${money:.2f}→${spend_projected(money, elapsed, left):.2f}" if money else ""),
         (f"  {seconds_span(left)} left", "dim"),
     )
-
-
-def _codex_meters(snapshot: Snapshot) -> list[Text]:
-    """Render Codex quota windows from shortest to longest."""
-    if not snapshot.gauges:
-        return [Text.assemble(("Codex     ", "magenta"), ("  no rate-limit event seen", "dim"))]
-    return [
-        Text.assemble(
-            (f"Codex {seconds_span(gauge.window_minutes * 60):>4} ", "magenta"),
-            widget_meter(gauge.used_percent / 100, METER_WIDTH),
-            f" {gauge.used_percent:5.1f}%",
-            (_reset(gauge.resets_at, snapshot.at), "dim"),
-        )
-        for gauge in snapshot.gauges
-    ]
 
 
 def _burn_lanes(snapshot: Snapshot, view: View) -> RenderableType:
@@ -344,3 +398,13 @@ def _heading(name: str, view: View) -> Text:
 def _reset(epoch: float | None, now: float) -> str:
     """The reset columns shared by every quota row: when, then how long until."""
     return f" {epoch_deadline(epoch)} {epoch_countdown(epoch, now)}"
+
+
+def _idle(now: float) -> str:
+    """The reset columns of a window not yet used: no reset is scheduled."""
+    return f" {'idle':<{len(_reset(None, now)) - 1}}"
+
+
+def _untouched(window: Quota) -> bool:
+    """Whether a window has recorded no use: nothing spent, no reset scheduled."""
+    return window.used_percent == 0.0 and window.resets_at is None

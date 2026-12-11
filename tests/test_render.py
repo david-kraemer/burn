@@ -1,5 +1,6 @@
 """Rendering: every view must produce a frame from any snapshot, empty included."""
 
+import dataclasses
 import re
 
 import pytest
@@ -8,7 +9,7 @@ from rich.console import Console
 from burn import views
 from burn.dashboard import _scrollbar, snapshot_dashboard
 from burn.format import HEAT, percent_tint
-from burn.model import Gauge, Quota, Reading, Snapshot, Spend, Usage
+from burn.model import Credits, Quota, Reading, Snapshot, Source, Spend, Usage
 from burn.state import Mode, Panel, View, table_viewport
 from burn.widgets import widget_meter
 
@@ -33,7 +34,7 @@ def busy(snapshot, call, tool):
     return snapshot(
         calls=calls,
         tools=[tool(920.0, "Bash", session="aaa", size=800)],
-        gauges=[Gauge(used_percent=17.0, window_minutes=300, resets_at=1789145166)],
+        codex=[Quota("5h00m", "session", used_percent=17.0, resets_at=1789145166)],
     )
 
 
@@ -151,7 +152,7 @@ def test_dashboard_fits_available_height(reading, busy, snapshot, call):
     """The layout accounts for the number of reported windows."""
     crowded = snapshot(
         calls=[call(at=1000.0, session=f"s{n:03d}", usage=Usage(input=n)) for n in range(60)],
-        gauges=busy.gauges,
+        quotas=busy.quotas,
         reading=reading,
     )
     assert len(plain(snapshot_dashboard(crowded, View()), height=24).splitlines()) <= 24
@@ -275,8 +276,8 @@ def test_a_weekly_quota_meter_says_which_day_it_resets(busy, snapshot):
 
 def test_a_codex_gauge_resetting_on_another_day_carries_its_date(snapshot):
     now = local(2026, 11, 16, 9, 0)
-    gauge = Gauge(used_percent=5.0, window_minutes=10080, resets_at=now + 2 * 86400)
-    assert "Wed Nov 18" in plain(snapshot_dashboard(snapshot(at=now, gauges=[gauge]), View()))
+    window = Quota("7d00h", "weekly", used_percent=5.0, resets_at=now + 2 * 86400)
+    assert "Wed Nov 18" in plain(snapshot_dashboard(snapshot(at=now, codex=[window]), View()))
 
 
 def test_scope_and_governing_trail_the_reset_columns(busy, snapshot):
@@ -328,3 +329,114 @@ def test_a_meter_colors_each_cell_by_its_own_band():
 def test_a_meter_with_a_style_is_one_color():
     meter = widget_meter(0.9, 20, "dim")
     assert {str(span.style) for span in meter.spans} == {"dim"}
+
+
+# ------------------------------------------------------------------ antigravity
+
+GEMINI = Reading(
+    at=1000.0,
+    windows=(
+        Quota("5h", "session", 2.0, resets_at=1789512599, scope="Gemini"),
+        Quota("week", "weekly", 0.0, scope="Gemini"),
+        Quota("5h", "session", 0.0, scope="Claude/GPT"),
+        Quota("week", "weekly", 0.0, scope="Claude/GPT"),
+    ),
+    credits=Credits(remaining=1234),
+)
+
+
+def every_agent(snapshot, calls=(), reading=GEMINI, at=1000.0):
+    return snapshot(
+        at=at, calls=calls, reading=REPORTED,
+        codex=[Quota("5h00m", "session", 17.0, resets_at=1789145166)],
+        quotas={Source.ANTIGRAVITY: reading},
+    )
+
+
+def meter_lines(frame):
+    return [line for line in frame.splitlines() if line.startswith(("Claude ", "Codex ", "Agy "))]
+
+
+def test_every_agents_brackets_line_up(snapshot):
+    frame = plain(snapshot_dashboard(every_agent(snapshot), View()))
+    bracketed = [line for line in meter_lines(frame) if "[" in line]
+    assert {line.split()[0] for line in bracketed} == {"Claude", "Codex", "Agy"}
+    assert {line.index("[") for line in bracketed} == {12}
+
+
+def test_every_agents_reset_columns_line_up(snapshot):
+    at = 1789512599 - 5 * 3600
+    frame = plain(snapshot_dashboard(every_agent(snapshot, at=at), View()))
+    dated = [line for line in meter_lines(frame) if DATED.search(line)]
+    assert {line.split()[0] for line in dated} == {"Claude", "Codex", "Agy"}
+    assert len({DATED.search(line).start() for line in dated}) == 1
+
+
+def test_meters_ignore_the_agent_filter(snapshot):
+    frame = plain(snapshot_dashboard(every_agent(snapshot), View(source=Source.CODEX)))
+    assert "Claude week" in frame and "Agy    5h" in frame
+
+
+def test_unused_claude_and_gpt_windows_are_hidden(snapshot):
+    lines = meter_lines(plain(snapshot_dashboard(every_agent(snapshot), View())))
+    agy = [line for line in lines if line.startswith("Agy")]
+    assert len(agy) == 3, "two Gemini windows and the credits"
+    assert not any("Claude/GPT" in line for line in agy)
+
+
+def test_a_used_claude_and_gpt_window_is_shown(snapshot):
+    used = Quota("5h", "session", 4.0, resets_at=1789512599, scope="Claude/GPT")
+    reading = dataclasses.replace(GEMINI, windows=(*GEMINI.windows[:2], used))
+    frame = plain(snapshot_dashboard(every_agent(snapshot, reading=reading), View()))
+    (row,) = [line for line in meter_lines(frame) if "Claude/GPT" in line]
+    assert row.startswith("Agy    5h") and "4.0%" in row
+
+
+def test_an_unused_gemini_window_is_idle_not_unknown(snapshot):
+    frame = plain(snapshot_dashboard(every_agent(snapshot), View()))
+    (week,) = [line for line in meter_lines(frame) if line.startswith("Agy    week")]
+    assert "idle" in week and "?" not in week
+
+
+def test_agy_credits_show_the_balance_without_a_bar(snapshot):
+    frame = plain(snapshot_dashboard(every_agent(snapshot), View()))
+    (cred,) = [line for line in meter_lines(frame) if line.startswith("Agy    cred")]
+    assert cred.rstrip() == "Agy    cred 1,234 remaining"
+
+
+def test_pending_agy_credits_show_no_value(snapshot):
+    pending = dataclasses.replace(GEMINI, pending=True)
+    frame = plain(snapshot_dashboard(every_agent(snapshot, reading=pending, at=1840.0), View()))
+    agy = [line for line in meter_lines(frame) if line.startswith("Agy")]
+    (cred,) = [line for line in agy if "cred" in line]
+    assert "remaining" not in cred and cred.index("[") == 12
+    assert "as of 14m ago" in agy[0]
+    assert sum("as of" in line for line in agy) == 1
+    assert not any("2.0%" in line for line in agy)
+
+
+def test_no_agy_data_is_said_only_when_there_are_agy_sessions(snapshot, call):
+    quiet = plain(snapshot_dashboard(snapshot(), View()))
+    assert "Agy" not in quiet
+    busy = snapshot(calls=[call(at=990.0, source=Source.ANTIGRAVITY, model="gemini-4-neon")])
+    frame = plain(snapshot_dashboard(busy, View()))
+    (agy,) = [line for line in frame.splitlines() if line.startswith("Agy")]
+    (codex,) = [line for line in frame.splitlines() if line.startswith("Codex")]
+    assert agy.index("no quota data") == codex.index("no rate-limit") == 12
+
+
+def test_the_plain_frame_is_ascii(snapshot, call):
+    from burn.cli import PLAIN_HEIGHT, _plain
+
+    calls = [call(at=990.0, source=Source.ANTIGRAVITY, model="gemini-4-neon-high", fanout=True)]
+    frame = _plain(snapshot_dashboard(every_agent(snapshot, calls=calls), View(), PLAIN_HEIGHT))
+    assert frame.isascii()
+    assert "Agy    cred 1,234 remaining" in frame
+    assert "4-neon-h~" in frame, "the vendor prefix is dropped from the model"
+
+
+def test_antigravity_sessions_take_their_own_colour(snapshot, call):
+    from burn.dashboard import AGENT_STYLE
+
+    assert AGENT_STYLE[Source.ANTIGRAVITY] not in {AGENT_STYLE[Source.CLAUDE],
+                                                   AGENT_STYLE[Source.CODEX]}

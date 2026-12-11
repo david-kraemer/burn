@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from burn.ingest import Carry, Tailer, _read_claude, _read_codex, _tail
+from burn.ingest import Carry, Tailer, _read_antigravity, _read_claude, _read_codex, _tail
 from burn.model import Source
 
 
@@ -126,7 +126,7 @@ def test_codex_call_inherits_model_and_project_from_earlier_headers():
     assert (call.usage.input, call.usage.cache_read) == (10, 90)
 
 
-def test_codex_gauges_are_labelled_by_window_length_not_by_key():
+def test_codex_windows_are_named_by_their_length_not_by_key():
     # For six weeks of one history the only gauge present was the seven-day
     # one, reported under the key "primary".
     fragment = _read_codex(
@@ -134,17 +134,21 @@ def test_codex_gauges_are_labelled_by_window_length_not_by_key():
             "primary": {"used_percent": 12.0, "window_minutes": 10080}}})],
         Carry(),
     )
-    assert [(g.window_minutes, g.used_percent) for g in fragment.gauges] == [(10080, 12.0)]
+    assert [(w.name, w.group, w.used_percent) for w in fragment.limits] == [
+        ("7d00h", "weekly", 12.0)
+    ]
 
 
-def test_codex_gauges_come_back_shortest_window_first():
+def test_codex_windows_come_back_shortest_window_first():
     fragment = _read_codex(
         [codex("event_msg", {"type": "token_count", "rate_limits": {
             "primary": {"used_percent": 1.0, "window_minutes": 10080},
             "secondary": {"used_percent": 2.0, "window_minutes": 300}}})],
         Carry(),
     )
-    assert [g.window_minutes for g in fragment.gauges] == [300, 10080]
+    assert [(w.name, w.group) for w in fragment.limits] == [
+        ("5h00m", "session"), ("7d00h", "weekly"),
+    ]
 
 
 def test_codex_pairs_tool_calls_with_their_output():
@@ -216,6 +220,7 @@ def polls(monkeypatch):
         return answers[len(taken) - 1]
 
     monkeypatch.setattr(ingest, "quota_reading", poll)
+    monkeypatch.setattr(ingest, "ag_reading", lambda: None)
     return taken, answers
 
 
@@ -234,7 +239,7 @@ def test_first_sample_reports_quota(polls):
     taken, answers = polls
     answers.append(fake_reading(1.0))
     tailer = Tailer()
-    assert sampled(tailer).reading.windows[0].used_percent == 1.0
+    assert sampled(tailer).quotas.get(Source.CLAUDE).windows[0].used_percent == 1.0
     assert taken == [0]
 
 
@@ -252,7 +257,7 @@ def test_failed_poll_keeps_last_reading(polls, monkeypatch):
     answers.extend([fake_reading(7.0), None])
     monkeypatch.setattr(ingest, "QUOTA_TTL", 0.0)
     tailer = Tailer()
-    assert sampled(tailer, times=2).reading.windows[0].used_percent == 7.0
+    assert sampled(tailer, times=2).quotas.get(Source.CLAUDE).windows[0].used_percent == 7.0
     assert len(taken) == 2
 
 
@@ -263,13 +268,13 @@ def test_poll_error_does_not_stop_sampling(polls, monkeypatch):
         raise RuntimeError("network error")
 
     monkeypatch.setattr(ingest, "quota_reading", explode)
-    assert sampled(Tailer()).reading is None
+    assert sampled(Tailer()).quotas.get(Source.CLAUDE) is None
 
 
 def test_no_remote_skips_quota_poll(polls):
     taken, answers = polls
     answers.append(fake_reading(1.0))
-    assert sampled(Tailer(remote=False)).reading is None
+    assert sampled(Tailer(remote=False)).quotas.get(Source.CLAUDE) is None
     assert taken == []
 
 
@@ -292,7 +297,7 @@ def test_quota_wait_ends_at_deadline(polls, monkeypatch):
 
     waited, snapshot = asyncio.run(run())
     assert waited < 5
-    assert snapshot.reading is None
+    assert snapshot.quotas.get(Source.CLAUDE) is None
 
 
 def test_late_poll_updates_later_frame(polls, monkeypatch):
@@ -311,8 +316,8 @@ def test_late_poll_updates_later_frame(polls, monkeypatch):
         return missed, await tailer.sample(300, settle=5.0)
 
     missed, arrived = asyncio.run(run())
-    assert missed.reading is None
-    assert arrived.reading.windows[0].used_percent == 3.0
+    assert missed.quotas.get(Source.CLAUDE) is None
+    assert arrived.quotas.get(Source.CLAUDE).windows[0].used_percent == 3.0
     assert len(taken) == 1, "a missed deadline must not start a second request"
 
 
@@ -446,3 +451,259 @@ def test_widening_within_the_retained_span_does_not_re_read(trees, monkeypatch):
     monkeypatch.setattr(ingest, "_tail", lambda p, o: offsets.append(o) or tail(p, o))
     asyncio.run(tailer.sample(600))
     assert offsets and 0 not in offsets
+
+
+# ------------------------------------------------------------------ antigravity
+
+
+def ag_step(index, kind, **fields):
+    """One Antigravity transcript step."""
+    source = "USER_EXPLICIT" if kind == "USER_INPUT" else "MODEL"
+    return {"step_index": index, "source": source, "type": kind, "status": "DONE",
+            "created_at": "2026-12-11T13:55:55Z", **fields}
+
+
+def ag_user(index, text):
+    return ag_step(index, "USER_INPUT", content=(
+        f"<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ncwd: /x\n"
+        "</ADDITIONAL_METADATA>"
+    ))
+
+
+def ag_plan(index, *tools, **fields):
+    return ag_step(index, "PLANNER_RESPONSE", **{
+        "model": "gemini-4-neon-high", "input_tokens": 2485, "cache_read_tokens": 10050,
+        "output_tokens": 246, "thinking": "a summary, not a count",
+        "tool_calls": [{"name": name, "args": {}} for name in tools], **fields,
+    })
+
+
+def ag_result(index, content):
+    return ag_step(index, "GENERIC", content=content)
+
+
+def test_antigravity_user_input_loses_its_wrapper():
+    carry = Carry(session="conv")
+    _read_antigravity([ag_user(0, "audit the PR"), ag_plan(1)], carry)
+    assert carry.prompt == "audit the PR"
+
+
+def test_antigravity_input_without_a_wrapper_drops_its_metadata():
+    carry = Carry()
+    _read_antigravity(
+        [ag_step(0, "USER_INPUT", content="plain ask\n<ADDITIONAL_METADATA>x")], carry
+    )
+    assert carry.prompt == "plain ask"
+
+
+def test_antigravity_tokens_map_to_uncached_input_and_cache_reads():
+    fragment = _read_antigravity([ag_user(0, "go"), ag_plan(4)], Carry(session="conv"))
+    ((tag, call),) = fragment.calls
+    assert tag == "ag|conv|4"
+    assert call.source == Source.ANTIGRAVITY
+    assert (call.session, call.project, call.model) == ("conv", "?", "gemini-4-neon-high")
+    assert (call.usage.input, call.usage.cache_write, call.usage.cache_read,
+            call.usage.output) == (2485, 0, 10050, 246)
+    assert call.thinking == 0, "thinking is summary text, not a token count"
+    assert call.prompt == "go" and not call.fanout and not call.sidechain
+
+
+@pytest.mark.parametrize("change", [
+    {"status": "RUNNING"}, {"created_at": "not a time"}, {"model": None},
+])
+def test_antigravity_skips_unfinished_or_incomplete_steps(change):
+    fragment = _read_antigravity([ag_plan(1, "read_file", **change)], Carry())
+    assert fragment.calls == ()
+
+
+def test_antigravity_results_match_their_calls_in_order():
+    fragment = _read_antigravity(
+        [ag_plan(1, "read_file", "run_command"), ag_result(2, "abc"), ag_result(3, "defgh")],
+        Carry(session="conv"),
+    )
+    assert [(t.name, t.size, t.session) for t in fragment.tools] == [
+        ("read_file", 3, "conv"), ("run_command", 5, "conv"),
+    ]
+
+
+def test_antigravity_queue_survives_a_split_read():
+    carry = Carry()
+    _read_antigravity([ag_plan(1, "read_file", "run_command"), ag_result(2, "a")], carry)
+    fragment = _read_antigravity([ag_result(3, "bb")], carry)
+    assert [(t.name, t.size) for t in fragment.tools] == [("run_command", 2)]
+
+
+def test_a_new_turn_drops_an_interrupted_turns_calls():
+    fragment = _read_antigravity(
+        [ag_plan(1, "run_command", "read_file"), ag_result(2, "a"),
+         ag_user(3, "stop"), ag_plan(4, "grep_search"), ag_result(5, "bb")],
+        Carry(),
+    )
+    assert [t.name for t in fragment.tools] == ["run_command", "grep_search"]
+
+
+def test_antigravity_result_without_a_call_is_ignored():
+    assert _read_antigravity([ag_result(2, "orphan")], Carry()).tools == ()
+
+
+@pytest.mark.parametrize("name", ["invoke_subagent", "run_workflow", "swarm"])
+def test_antigravity_fanout_tools_mark_the_call(name):
+    fragment = _read_antigravity([ag_plan(1, "read_file", name)], Carry(session="c"))
+    assert fragment.fanout == ("ag|c|1",)
+
+
+def brain_step(**fields):
+    """An Antigravity step stamped now, so it falls inside any window."""
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return {**fields, "created_at": stamp}
+
+
+@pytest.fixture
+def brain(monkeypatch, tmp_path):
+    """Point the Tailer at an empty Antigravity tree laid out as agy writes it."""
+    from burn import ingest
+
+    root = tmp_path / "brain"
+    monkeypatch.setattr(
+        ingest, "TREES",
+        tuple((root, s, p) for _, s, p in ingest.TREES if s == Source.ANTIGRAVITY),
+    )
+    return root
+
+
+def test_antigravity_transcripts_are_read_from_the_full_log(brain):
+    logs = brain / "3195d720-9774-4143-b8e3-0468bf3f760c" / ".system_generated" / "logs"
+    appended(logs / "transcript_full.jsonl", brain_step(**ag_plan(1, "read_file")),
+             brain_step(**ag_result(2, "x" * 9000)))
+    # The compact log clips results; reading it as well would double every call.
+    appended(logs / "transcript.jsonl", brain_step(**ag_plan(1, "read_file")))
+    snapshot = asyncio.run(Tailer(remote=False).sample(60))
+    (call,) = snapshot.calls
+    assert (call.source, call.session) == (Source.ANTIGRAVITY, "3195d720-977")
+    assert [(t.name, t.size) for t in snapshot.tools] == [("read_file", 9000)]
+
+
+def test_antigravity_steps_read_twice_are_one_call(brain):
+    path = brain / "c0ffee00-0000" / ".system_generated" / "logs" / "transcript_full.jsonl"
+    tailer = Tailer(remote=False)
+    appended(path, brain_step(**ag_plan(1)))
+    asyncio.run(tailer.sample(60))
+    appended(path, brain_step(**ag_plan(1)), brain_step(**ag_plan(2)))
+    assert len(asyncio.run(tailer.sample(60)).calls) == 2
+
+
+# ------------------------------------------------------------ per-agent quota
+
+
+@pytest.fixture
+def both(monkeypatch):
+    """Disable transcript reads and script each remote source's answers."""
+    from burn import ingest
+
+    monkeypatch.setattr(ingest, "_transcripts", lambda horizon: [])
+    asked = {Source.CLAUDE: [], Source.ANTIGRAVITY: []}
+
+    def scripted(source):
+        def poll():
+            answers = asked[source]
+            answers.append(None)
+            return fake_reading(10.0 * len(answers)) if source == Source.CLAUDE else (
+                fake_reading(1.0) if len(answers) == 1 else None
+            )
+        return poll
+
+    monkeypatch.setattr(ingest, "quota_reading", scripted(Source.CLAUDE))
+    monkeypatch.setattr(ingest, "ag_reading", scripted(Source.ANTIGRAVITY))
+    return asked
+
+
+def test_each_remote_source_is_polled_and_reported(both):
+    snapshot = sampled(Tailer())
+    assert list(snapshot.quotas) == [Source.CLAUDE, Source.ANTIGRAVITY]
+    assert {source: len(polls) for source, polls in both.items()} == {
+        Source.CLAUDE: 1, Source.ANTIGRAVITY: 1,
+    }
+
+
+def test_one_sources_failure_keeps_its_own_last_reading(both, monkeypatch):
+    from burn import ingest
+
+    monkeypatch.setattr(ingest, "QUOTA_TTL", 0.0)
+    snapshot = sampled(Tailer(), times=2)
+    assert snapshot.quotas[Source.CLAUDE].windows[0].used_percent == 20.0
+    assert snapshot.quotas[Source.ANTIGRAVITY].windows[0].used_percent == 1.0
+
+
+def test_no_remote_polls_neither_source(both):
+    assert sampled(Tailer(remote=False)).quotas == {}
+    assert both == {Source.CLAUDE: [], Source.ANTIGRAVITY: []}
+
+
+def test_cached_shapes_draw_before_the_first_answer(monkeypatch):
+    from burn import ingest
+
+    monkeypatch.setattr(ingest, "_transcripts", lambda horizon: [])
+    release = threading.Event()
+    monkeypatch.setattr(ingest, "quota_reading", lambda: release.wait(5) and None)
+    monkeypatch.setattr(ingest, "ag_reading", lambda: release.wait(5) and None)
+    monkeypatch.setattr(ingest, "quota_shape", lambda: fake_reading(4.0))
+    monkeypatch.setattr(ingest, "ag_shape", lambda: fake_reading(5.0))
+
+    async def run():
+        snapshot = await Tailer().sample(300, settle=0.01)
+        release.set()
+        return snapshot
+
+    snapshot = asyncio.run(run())
+    assert snapshot.quotas[Source.CLAUDE].windows[0].used_percent == 4.0
+    assert snapshot.quotas[Source.ANTIGRAVITY].windows[0].used_percent == 5.0
+
+
+def test_settle_waits_for_every_source(monkeypatch):
+    from burn import ingest
+
+    monkeypatch.setattr(ingest, "_transcripts", lambda horizon: [])
+    monkeypatch.setattr(ingest, "quota_reading", lambda: fake_reading(1.0))
+    monkeypatch.setattr(ingest, "ag_reading", lambda: time.sleep(0.2) or fake_reading(2.0))
+    assert set(sampled(Tailer()).quotas) == {Source.CLAUDE, Source.ANTIGRAVITY}
+
+
+def test_close_cancels_every_poll(monkeypatch):
+    from burn import ingest
+
+    monkeypatch.setattr(ingest, "_transcripts", lambda horizon: [])
+    release = threading.Event()
+    monkeypatch.setattr(ingest, "quota_reading", lambda: release.wait(5))
+    monkeypatch.setattr(ingest, "ag_reading", lambda: release.wait(5))
+
+    async def run():
+        tailer = Tailer()
+        await tailer.sample(300)
+        polling = list(tailer._polling.values())
+        tailer.close()
+        await asyncio.sleep(0)
+        release.set()
+        return polling, tailer._polling
+
+    polling, left = asyncio.run(run())
+    assert len(polling) == 2 and all(task.cancelled() for task in polling)
+    assert left == {}
+
+
+def test_codex_limits_become_its_quota_reading(monkeypatch, tmp_path):
+    from burn import ingest
+
+    root = tmp_path / "codex"
+    monkeypatch.setattr(ingest, "TREES", ((root, Source.CODEX, "*/*/*/rollout-*.jsonl"),))
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    appended(
+        root / "2026" / "12" / "11" / "rollout-x.jsonl",
+        codex("event_msg", {"type": "token_count", "rate_limits": {
+            "primary": {"used_percent": 3.0, "window_minutes": 300, "resets_at": 1789797000},
+        }}, at=stamp),
+    )
+    reading = asyncio.run(Tailer(remote=False).sample(60)).quotas[Source.CODEX]
+    assert [(w.name, w.used_percent, w.resets_at) for w in reading.windows] == [
+        ("5h00m", 3.0, 1789797000)
+    ]
+    assert not reading.pending and abs(reading.at - time.time()) < 5

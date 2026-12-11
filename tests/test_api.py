@@ -7,9 +7,10 @@ import time
 import pytest
 
 import burn
-from burn import Gauge, Quota, Reading, Snapshot, Source, Spend, Usage, View, ingest
+from burn import Credits, Quota, Reading, Snapshot, Source, Spend, Usage, View, ingest
 
-LEGACY_KEYS = {"at", "window_minutes", "quota", "quota_pending", "quota_at", "spend", "sessions"}
+DOCUMENT_KEYS = {"schema", "at", "window_minutes", "source", "quotas", "sessions"}
+READING_KEYS = {"at", "pending", "windows", "spend", "credits"}
 QUOTA_KEYS = {"name", "group", "used_percent", "resets_at", "scope", "active"}
 ROW_KEYS = {"session", "project", "weight", "rate", "cost", "ctx", "last"}
 
@@ -21,20 +22,45 @@ def reported(snapshot, call):
         windows=(Quota("week", "weekly", 8.0, resets_at=1789797599.5, active=True),),
         spend=Spend(used=1.5, cap=10.0),
     )
+    codex = Reading(at=980.0, windows=(Quota("7d00h", "weekly", 12.0, 1789797000),))
+    gemini = Reading(
+        at=995.0,
+        windows=(
+            Quota("5h", "session", 2.0, resets_at=1789790000.0, scope="Gemini"),
+            Quota("week", "weekly", 0.0, scope="Claude/GPT"),
+        ),
+        credits=Credits(remaining=40),
+    )
     return snapshot(
         at=1000.0,
         calls=[call(at=950.0, session="aaa", usage=Usage(10, 20, 300, 40))],
-        gauges=[Gauge(12.0, 10080, 1789797000)],
-        reading=reading,
+        quotas={Source.CLAUDE: reading, Source.CODEX: codex, Source.ANTIGRAVITY: gemini},
     )
 
 
-def test_the_document_keeps_every_field_rexops_reads(reported):
+def test_the_document_has_every_schema_2_field(reported):
     doc = burn.burn_document(reported, View(window=60))
-    assert doc.keys() >= LEGACY_KEYS
-    assert doc["quota"][0].keys() >= QUOTA_KEYS
+    assert doc.keys() >= DOCUMENT_KEYS
+    assert doc["schema"] == 2
+    assert list(doc["quotas"]) == ["cc", "cx", "ag"]
+    assert all(entry.keys() >= READING_KEYS for entry in doc["quotas"].values())
+    assert doc["quotas"]["cc"]["windows"][0].keys() >= QUOTA_KEYS
     assert doc["sessions"][0].keys() >= ROW_KEYS
     assert doc["window_minutes"] == 60
+
+
+def test_each_agent_keeps_its_own_kind_of_credit(reported):
+    quotas = burn.burn_document(reported, View())["quotas"]
+    assert quotas["cc"]["spend"] == {"used": 1.5, "cap": 10.0}
+    assert quotas["cc"]["credits"] is None
+    assert quotas["ag"]["credits"] == {"remaining": 40}
+    assert quotas["ag"]["spend"] is None
+    assert [w["scope"] for w in quotas["ag"]["windows"]] == ["Gemini", "Claude/GPT"]
+
+
+def test_the_agent_filter_does_not_narrow_quota(reported):
+    doc = burn.burn_document(reported, View(source=Source.CODEX))
+    assert list(doc["quotas"]) == ["cc", "cx", "ag"]
 
 
 def test_the_document_survives_a_json_round_trip(reported):
@@ -44,33 +70,38 @@ def test_the_document_survives_a_json_round_trip(reported):
 
 def test_reset_times_stay_raw_epochs(reported):
     doc = burn.burn_document(reported, View())
-    assert doc["quota"][0]["resets_at"] == 1789797599.5
-    assert doc["codex"] == [{"used_percent": 12.0, "window_minutes": 10080,
-                             "resets_at": 1789797000}]
+    assert doc["quotas"]["cc"]["windows"][0]["resets_at"] == 1789797599.5
+    assert doc["quotas"]["cx"]["windows"] == [{
+        "name": "7d00h", "group": "weekly", "used_percent": 12.0, "resets_at": 1789797000,
+        "scope": None, "active": False,
+    }]
+    assert doc["quotas"]["ag"]["windows"][1]["resets_at"] is None
 
 
 def test_the_document_says_how_old_its_quota_is(reported):
     import dataclasses
 
     doc = burn.burn_document(reported, View())
-    assert (doc["schema"], doc["quota_at"], doc["quota_pending"]) == (1, 990.0, False)
-    pending = dataclasses.replace(reported.reading, pending=True)
-    stale = dataclasses.replace(reported, reading=pending)
-    assert burn.burn_document(stale, View())["quota_pending"] is True
-    assert burn.burn_document(Snapshot(at=1.0), View())["quota_at"] is None
+    assert (doc["quotas"]["cc"]["at"], doc["quotas"]["cc"]["pending"]) == (990.0, False)
+    assert doc["quotas"]["cx"]["at"] == 980.0
+    pending = dataclasses.replace(reported.quotas[Source.CLAUDE], pending=True)
+    stale = dataclasses.replace(reported, quotas={**reported.quotas, Source.CLAUDE: pending})
+    assert burn.burn_document(stale, View())["quotas"]["cc"]["pending"] is True
+    assert burn.burn_document(Snapshot(at=1.0), View())["quotas"] == {}
 
 
 def test_a_pending_document_keeps_its_windows_and_their_age(reported):
     """Consumers see the windows, that their values are withheld, and how old they are."""
     import dataclasses
 
+    pending = dataclasses.replace(reported.quotas[Source.CLAUDE], pending=True)
     stale = dataclasses.replace(
-        reported, at=990.0 + 3600, reading=dataclasses.replace(reported.reading, pending=True)
+        reported, at=990.0 + 3600, quotas={**reported.quotas, Source.CLAUDE: pending}
     )
     doc = burn.burn_document(stale, View())
-    assert doc["quota_pending"] is True
-    assert [q["name"] for q in doc["quota"]] == ["week"]
-    assert doc["at"] - doc["quota_at"] == 3600
+    assert doc["quotas"]["cc"]["pending"] is True
+    assert [q["name"] for q in doc["quotas"]["cc"]["windows"]] == ["week"]
+    assert doc["at"] - doc["quotas"]["cc"]["at"] == 3600
 
 
 # ------------------------------------------------------------------ sampling
