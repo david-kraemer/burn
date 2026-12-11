@@ -27,7 +27,7 @@ from .format import (
     series_sparkline,
     text_trim,
 )
-from .model import CACHE_TTL, Call, Snapshot, Usage, calls_compactions
+from .model import CACHE_TTL, Call, Snapshot, Source, Usage, calls_compactions
 from .widgets import widget_bar, widget_columns, widget_grid
 
 __all__ = []
@@ -89,15 +89,19 @@ def report_turns(snapshot: Snapshot, top: int = 15) -> RenderableType:
     table.add_column("PROMPT", width=38, no_wrap=True)
 
     # "Most expensive" is dollars, not tokens: a heavily-used cheap model
-    # can outweigh a pricier one in tokens while costing less.
-    ranked = sorted(grouped.items(), key=lambda kv: -sum(call_dollars(c) for c in kv[1]))
-    for (session, prompt), items in ranked[:top]:
-        cost = sum(call_dollars(c) for c in items)
+    # can outweigh a pricier one in tokens while costing less. Agents that
+    # record no cost tie at $0; rank those by weight.
+    totals = [
+        (key, items, sum(call_dollars(c) for c in items), sum(c.weight for c in items))
+        for key, items in grouped.items()
+    ]
+    ranked = sorted(totals, key=lambda t: (-t[2], -t[3]))
+    for (session, prompt), items, cost, weight in ranked[:top]:
         table.add_row(
             epoch_stamp(items[0].at),
             session,
             str(len(items)),
-            Text(number_quantity(sum(c.weight for c in items)), style="bold"),
+            Text(number_quantity(weight), style="bold"),
             f"${cost:.2f}" if cost else "·",
             text_trim(" ".join(prompt.split()), 38),
         )
@@ -125,7 +129,7 @@ def report_session(snapshot: Snapshot, target: str | None) -> RenderableType:
     facts = [
         ("session", f"{items[0].session}  ·  {items[0].project}  ·  {items[0].source}"),
         ("span", f"{seconds_span(items[-1].at - items[0].at)} over {len(items)} calls"),
-        ("weighted", f"{number_quantity(total.weight)}  (~${money:.2f})"),
+        ("weighted", number_quantity(total.weight) + (f"  (~${money:.2f})" if money else "")),
         ("context", f"{number_quantity(own[-1].prefix)} now, peak {number_quantity(peak)}"),
         ("cache", f"{hit:.0f}% hits, {number_quantity(total.cache_write)} re-created"),
         ("thinking", number_quantity(sum(c.thinking for c in items))),
@@ -140,9 +144,14 @@ def report_session(snapshot: Snapshot, target: str | None) -> RenderableType:
     if collapses := calls_compactions(own):
         facts.append(("compactions", f"{collapses} (context discarded and rebuilt)"))
     if any(c.fanout for c in items):
-        facts.append(
-            ("fan-out", Text("yes — subagent transcripts are counted in this session", "yellow"))
+        # Claude folds subagent transcripts into the parent session. Antigravity
+        # writes each subagent its own brain/<uuid>/ conversation.
+        where = (
+            "subagents run as their own sessions, listed separately"
+            if items[0].source == Source.ANTIGRAVITY
+            else "subagent transcripts are counted in this session"
         )
+        facts.append(("fan-out", Text(f"yes — {where}", "yellow")))
 
     curve = series_resample([float(c.prefix) for c in own], 56)
     low, high = min(curve), max(curve)
@@ -174,7 +183,9 @@ def report_cost(snapshot: Snapshot, window: int) -> RenderableType:
         entry[1] += call_dollars(call)
 
     spend = widget_columns([("PROJECT", 24)], [("WEIGHT", 8), ("COST", 8)])
-    for (source, project), (weight, money) in sorted(spent.items(), key=lambda kv: -kv[1][1])[:15]:
+    # Agents that record no cost tie at $0; rank those by weight.
+    ranked = sorted(spent.items(), key=lambda kv: (-kv[1][1], -kv[1][0]))
+    for (source, project), (weight, money) in ranked[:15]:
         spend.add_row(
             f"{source}  {text_trim(project, 20)}",
             number_quantity(weight),

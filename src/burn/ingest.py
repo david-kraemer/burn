@@ -181,7 +181,7 @@ class Tailer:
                 found.append((path, offset, _parse(lines, source, self._carry_for(path, source))))
         return found
 
-    def _carry_for(self, path: pathlib.Path, source: str) -> Carry:
+    def _carry_for(self, path: pathlib.Path, source: Source) -> Carry:
         if path not in self._carry:
             match source:
                 case Source.CODEX:
@@ -256,7 +256,7 @@ def _remote_quotas() -> tuple[
     )
 
 
-def _parse(lines: Iterable[str], source: str, carry: Carry) -> Fragment:
+def _parse(lines: Iterable[str], source: Source, carry: Carry) -> Fragment:
     """Parse one batch of appended lines."""
     match source:
         case Source.CLAUDE:
@@ -445,7 +445,6 @@ def _codex_limits(reported: dict) -> tuple[Quota, ...]:
 def _read_antigravity(records: Iterable[dict], carry: Carry) -> Fragment:
     """Parse Antigravity steps: user input, model calls, and tool results."""
     calls: list[tuple[str, Call]] = []
-    fanout: list[str] = []
     tools: list[Tooling] = []
 
     for record in records:
@@ -458,7 +457,8 @@ def _read_antigravity(records: Iterable[dict], carry: Carry) -> Fragment:
                 carry.queue.clear()
             case "PLANNER_RESPONSE":
                 model = record.get("model")
-                if record.get("status") != "DONE" or at is None or not model:
+                step = record.get("step_index")
+                if record.get("status") != "DONE" or at is None or not model or step is None:
                     continue
                 names = [
                     str(tc.get("name") or "?")
@@ -466,9 +466,7 @@ def _read_antigravity(records: Iterable[dict], carry: Carry) -> Fragment:
                     if isinstance(tc, dict)
                 ]
                 carry.queue.extend(names)
-                tag = f"ag|{carry.session}|{record.get('step_index')}"
-                if any(name in FANOUT_TOOLS for name in names):
-                    fanout.append(tag)
+                tag = f"ag|{carry.session}|{step}"
                 calls.append(
                     (
                         tag,
@@ -487,6 +485,7 @@ def _read_antigravity(records: Iterable[dict], carry: Carry) -> Fragment:
                                 output=record.get("output_tokens") or 0,
                             ),
                             prompt=carry.prompt,
+                            fanout=any(name in FANOUT_TOOLS for name in names),
                         ),
                     )
                 )
@@ -495,7 +494,7 @@ def _read_antigravity(records: Iterable[dict], carry: Carry) -> Fragment:
                     name = carry.queue.popleft()
                     size = len(record.get("content") or "")
                     tools.append(Tooling(at or 0.0, carry.session, name, size))
-    return Fragment(calls=tuple(calls), fanout=tuple(fanout), tools=tuple(tools))
+    return Fragment(calls=tuple(calls), tools=tuple(tools))
 
 
 def _ag_prompt(content: str) -> str:
@@ -512,7 +511,7 @@ def _blocks(message: dict) -> Iterator[dict]:
             yield block
 
 
-def _transcripts(horizon: float) -> list[tuple[pathlib.Path, str]]:
+def _transcripts(horizon: float) -> list[tuple[pathlib.Path, Source]]:
     """Return transcript files changed since ``horizon``."""
     found = []
     for root, source, pattern in TREES:

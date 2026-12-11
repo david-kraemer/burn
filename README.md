@@ -180,7 +180,7 @@ percentages recorded by Codex.
 
 The Antigravity meters show the Gemini model group's windows. Other model
 groups (Claude and GPT) appear once they record use. Its credit balance has no
-cap, so `Agy cred` shows the balance with no bar.
+cap, so `Gemini cred` shows the balance with no bar.
 
 ## Limits
 

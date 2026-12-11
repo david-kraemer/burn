@@ -312,15 +312,18 @@ def _ag_reported() -> Response:
     """Run ``agy usage`` and ``agy /credits`` together under one deadline.
 
     The usage answer decides success. A failed credits answer only leaves the
-    credits unknown; it does not discard valid windows.
+    credits unknown; it does not discard valid windows. A failed usage answer
+    kills the credits command at once rather than wait for an unused result.
     """
     deadline = time.monotonic() + AG_QUOTA_TIMEOUT
     usage = _spawned(["agy", "usage", "--json"])
     credits = _spawned(["agy", "-p", "/credits", "--output-format", "json"])
     usage_data = _ag_data(_finished(usage, deadline), "usage")
-    credits_data = _ag_data(_finished(credits, deadline), "credits")
     if usage_data is None or _ag_windows(usage_data) is None:
+        if credits is not None:
+            _kill(credits)
         return Response()
+    credits_data = _ag_data(_finished(credits, deadline), "credits")
     return Response(payload={"usage": usage_data, "credits": credits_data})
 
 
@@ -360,10 +363,7 @@ def _finished(process: subprocess.Popen[bytes] | None, deadline: float) -> objec
     try:
         out, _ = process.communicate(timeout=max(deadline - time.monotonic(), 0.0))
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(OSError):
-            os.killpg(process.pid, signal.SIGKILL)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            process.communicate(timeout=REAP_TIMEOUT)
+        _kill(process)
         return None
     if process.returncode != 0:
         return None
@@ -371,6 +371,14 @@ def _finished(process: subprocess.Popen[bytes] | None, deadline: float) -> objec
         return json.loads(out)
     except ValueError:
         return None
+
+
+def _kill(process: subprocess.Popen[bytes]) -> None:
+    """Kill a started command with its process group, and reap it."""
+    with contextlib.suppress(OSError):
+        os.killpg(process.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.communicate(timeout=REAP_TIMEOUT)
 
 
 def _ag_data(answer: object, command: str) -> dict | None:

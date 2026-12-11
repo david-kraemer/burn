@@ -213,7 +213,11 @@ async def _report(args: argparse.Namespace, view: View) -> None:
     # A one-shot view has no later frame. If remote quota is enabled, wait for
     # the request.
     settle = SETTLE if remote else 0.0
-    snapshot = await Tailer(remote=remote).sample(args.window, settle=settle)
+    tailer = Tailer(remote=remote)
+    try:
+        snapshot = await tailer.sample(args.window, settle=settle)
+    finally:
+        tailer.close()
     if _plain_wanted(args):
         sys.stdout.write(_plain(_render(args, view, snapshot, PLAIN_HEIGHT)))
         return

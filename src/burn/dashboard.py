@@ -127,7 +127,12 @@ def _codex_meters(snapshot: Snapshot) -> list[Text]:
     """Render Codex quota windows from shortest to longest."""
     reading = snapshot.quotas.get(Source.CODEX)
     if reading is None or not reading.windows:
-        return [Text.assemble(("Codex     ", "magenta"), ("  no rate-limit event seen", "dim"))]
+        return [
+            Text.assemble(
+                (AGENT_PREFIX[Source.CODEX].ljust(LABEL_WIDTH), AGENT_STYLE[Source.CODEX]),
+                ("no rate-limit event seen", "dim"),
+            )
+        ]
     drawn = [
         _quota_meter(Source.CODEX, window, snapshot.at, reading.pending)
         for window in reading.windows
@@ -146,7 +151,8 @@ def _ag_meters(snapshot: Snapshot) -> list[Text]:
     reading = snapshot.quotas.get(Source.ANTIGRAVITY)
     if reading is None:
         if any(c.source == Source.ANTIGRAVITY for c in snapshot.calls):
-            return [Text.assemble(("Agy       ", style), ("  no quota data", "dim"))]
+            label = AGENT_PREFIX[Source.ANTIGRAVITY].ljust(LABEL_WIDTH)
+            return [Text.assemble((label, style), ("no quota data", "dim"))]
         return []
     drawn = [
         _quota_meter(Source.ANTIGRAVITY, window, snapshot.at, reading.pending)
@@ -176,20 +182,23 @@ def _quota_meter(source: Source, window: Quota, now: float, unread: bool = False
     If a window is pending, keep its row and width. Show no value until the
     request completes. The reset columns are fixed-width; the scope and the
     governing mark trail them so they cannot push the times out of line.
+    Antigravity's primary scope repeats its label, so it is left out.
     """
+    redundant = source == Source.ANTIGRAVITY and window.scope == AG_PRIMARY
+    scope = None if redundant else window.scope
     if unread:
         return Text.assemble(
             _label(source, window.name),
             widget_meter(0.0, METER_WIDTH, "dim"),
             (UNREAD, "dim"),
-            (f"  {window.scope}", "dim") if window.scope else "",
+            (f"  {scope}", "dim") if scope else "",
         )
     return Text.assemble(
         _label(source, window.name),
         widget_meter(window.used_percent / 100, METER_WIDTH),
         f" {window.used_percent:5.1f}%",
         (_idle(now) if _untouched(window) else _reset(window.resets_at, now), "dim"),
-        (f"  {window.scope}", "dim") if window.scope else "",
+        (f"  {scope}", "dim") if scope else "",
         ("  governing", "yellow") if window.active else "",
     )
 

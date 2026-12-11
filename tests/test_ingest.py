@@ -509,7 +509,7 @@ def test_antigravity_tokens_map_to_uncached_input_and_cache_reads():
 
 
 @pytest.mark.parametrize("change", [
-    {"status": "RUNNING"}, {"created_at": "not a time"}, {"model": None},
+    {"status": "RUNNING"}, {"created_at": "not a time"}, {"model": None}, {"step_index": None},
 ])
 def test_antigravity_skips_unfinished_or_incomplete_steps(change):
     fragment = _read_antigravity([ag_plan(1, "read_file", **change)], Carry())
@@ -549,7 +549,8 @@ def test_antigravity_result_without_a_call_is_ignored():
 @pytest.mark.parametrize("name", ["invoke_subagent", "run_workflow", "swarm"])
 def test_antigravity_fanout_tools_mark_the_call(name):
     fragment = _read_antigravity([ag_plan(1, "read_file", name)], Carry(session="c"))
-    assert fragment.fanout == ("ag|c|1",)
+    ((tag, call),) = fragment.calls
+    assert tag == "ag|c|1" and call.fanout
 
 
 def brain_step(**fields):

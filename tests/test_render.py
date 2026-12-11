@@ -354,13 +354,14 @@ def every_agent(snapshot, calls=(), reading=GEMINI, at=1000.0):
 
 
 def meter_lines(frame):
-    return [line for line in frame.splitlines() if line.startswith(("Claude ", "Codex ", "Agy "))]
+    prefixes = ("Claude ", "Codex ", "Gemini ")
+    return [line for line in frame.splitlines() if line.startswith(prefixes)]
 
 
 def test_every_agents_brackets_line_up(snapshot):
     frame = plain(snapshot_dashboard(every_agent(snapshot), View()))
     bracketed = [line for line in meter_lines(frame) if "[" in line]
-    assert {line.split()[0] for line in bracketed} == {"Claude", "Codex", "Agy"}
+    assert {line.split()[0] for line in bracketed} == {"Claude", "Codex", "Gemini"}
     assert {line.index("[") for line in bracketed} == {12}
 
 
@@ -368,18 +369,18 @@ def test_every_agents_reset_columns_line_up(snapshot):
     at = 1789512599 - 5 * 3600
     frame = plain(snapshot_dashboard(every_agent(snapshot, at=at), View()))
     dated = [line for line in meter_lines(frame) if DATED.search(line)]
-    assert {line.split()[0] for line in dated} == {"Claude", "Codex", "Agy"}
+    assert {line.split()[0] for line in dated} == {"Claude", "Codex", "Gemini"}
     assert len({DATED.search(line).start() for line in dated}) == 1
 
 
 def test_meters_ignore_the_agent_filter(snapshot):
     frame = plain(snapshot_dashboard(every_agent(snapshot), View(source=Source.CODEX)))
-    assert "Claude week" in frame and "Agy    5h" in frame
+    assert "Claude week" in frame and "Gemini 5h" in frame
 
 
 def test_unused_claude_and_gpt_windows_are_hidden(snapshot):
     lines = meter_lines(plain(snapshot_dashboard(every_agent(snapshot), View())))
-    agy = [line for line in lines if line.startswith("Agy")]
+    agy = [line for line in lines if line.startswith("Gemini")]
     assert len(agy) == 3, "two Gemini windows and the credits"
     assert not any("Claude/GPT" in line for line in agy)
 
@@ -389,25 +390,31 @@ def test_a_used_claude_and_gpt_window_is_shown(snapshot):
     reading = dataclasses.replace(GEMINI, windows=(*GEMINI.windows[:2], used))
     frame = plain(snapshot_dashboard(every_agent(snapshot, reading=reading), View()))
     (row,) = [line for line in meter_lines(frame) if "Claude/GPT" in line]
-    assert row.startswith("Agy    5h") and "4.0%" in row
+    assert row.startswith("Gemini 5h") and "4.0%" in row
 
 
 def test_an_unused_gemini_window_is_idle_not_unknown(snapshot):
     frame = plain(snapshot_dashboard(every_agent(snapshot), View()))
-    (week,) = [line for line in meter_lines(frame) if line.startswith("Agy    week")]
+    (week,) = [line for line in meter_lines(frame) if line.startswith("Gemini week")]
     assert "idle" in week and "?" not in week
+
+
+def test_gemini_windows_do_not_repeat_their_scope(snapshot):
+    frame = plain(snapshot_dashboard(every_agent(snapshot), View()))
+    gemini = [line for line in meter_lines(frame) if line.startswith("Gemini ")]
+    assert gemini and all(line.count("Gemini") == 1 for line in gemini)
 
 
 def test_agy_credits_show_the_balance_without_a_bar(snapshot):
     frame = plain(snapshot_dashboard(every_agent(snapshot), View()))
-    (cred,) = [line for line in meter_lines(frame) if line.startswith("Agy    cred")]
-    assert cred.rstrip() == "Agy    cred 1,234 remaining"
+    (cred,) = [line for line in meter_lines(frame) if line.startswith("Gemini cred")]
+    assert cred.rstrip() == "Gemini cred 1,234 remaining"
 
 
 def test_pending_agy_credits_show_no_value(snapshot):
     pending = dataclasses.replace(GEMINI, pending=True)
     frame = plain(snapshot_dashboard(every_agent(snapshot, reading=pending, at=1840.0), View()))
-    agy = [line for line in meter_lines(frame) if line.startswith("Agy")]
+    agy = [line for line in meter_lines(frame) if line.startswith("Gemini")]
     (cred,) = [line for line in agy if "cred" in line]
     assert "remaining" not in cred and cred.index("[") == 12
     assert "as of 14m ago" in agy[0]
@@ -417,10 +424,10 @@ def test_pending_agy_credits_show_no_value(snapshot):
 
 def test_no_agy_data_is_said_only_when_there_are_agy_sessions(snapshot, call):
     quiet = plain(snapshot_dashboard(snapshot(), View()))
-    assert "Agy" not in quiet
+    assert "Gemini" not in quiet
     busy = snapshot(calls=[call(at=990.0, source=Source.ANTIGRAVITY, model="gemini-4-neon")])
     frame = plain(snapshot_dashboard(busy, View()))
-    (agy,) = [line for line in frame.splitlines() if line.startswith("Agy")]
+    (agy,) = [line for line in frame.splitlines() if line.startswith("Gemini")]
     (codex,) = [line for line in frame.splitlines() if line.startswith("Codex")]
     assert agy.index("no quota data") == codex.index("no rate-limit") == 12
 
@@ -431,7 +438,7 @@ def test_the_plain_frame_is_ascii(snapshot, call):
     calls = [call(at=990.0, source=Source.ANTIGRAVITY, model="gemini-4-neon-high", fanout=True)]
     frame = _plain(snapshot_dashboard(every_agent(snapshot, calls=calls), View(), PLAIN_HEIGHT))
     assert frame.isascii()
-    assert "Agy    cred 1,234 remaining" in frame
+    assert "Gemini cred 1,234 remaining" in frame
     assert "4-neon-h~" in frame, "the vendor prefix is dropped from the model"
 
 
@@ -440,3 +447,35 @@ def test_antigravity_sessions_take_their_own_colour(snapshot, call):
 
     assert AGENT_STYLE[Source.ANTIGRAVITY] not in {AGENT_STYLE[Source.CLAUDE],
                                                    AGENT_STYLE[Source.CODEX]}
+
+
+def free_calls(call):
+    """Antigravity calls in two sessions: the lighter one first. Neither records cost."""
+    return [
+        call(at=900.0, session="light", source=Source.ANTIGRAVITY, model="gemini-4-neon",
+             usage=Usage(output=10), prompt="light prompt"),
+        call(at=910.0, session="heavy", source=Source.ANTIGRAVITY, model="gemini-4-neon",
+             usage=Usage(output=10_000), prompt="heavy prompt", fanout=True),
+    ]
+
+
+def test_free_turns_rank_by_weight(snapshot, call):
+    frame = plain(views.report_turns(snapshot(calls=free_calls(call))))
+    assert frame.index("heavy prompt") < frame.index("light prompt")
+
+
+def test_free_projects_rank_by_weight(snapshot, call):
+    calls = [dataclasses.replace(c, project=c.session) for c in free_calls(call)]
+    frame = plain(views.report_cost(snapshot(calls=calls), 300))
+    assert frame.index("ag  heavy") < frame.index("ag  light")
+
+
+def test_free_session_shows_no_dollar_estimate(snapshot, call):
+    frame = plain(views.report_session(snapshot(calls=free_calls(call)), "heavy"))
+    (weighted,) = [line for line in frame.splitlines() if "weighted" in line]
+    assert "$" not in weighted
+
+
+def test_antigravity_fan_out_points_to_separate_sessions(snapshot, call):
+    frame = plain(views.report_session(snapshot(calls=free_calls(call)), "heavy"))
+    assert "listed separately" in frame and "counted in this session" not in frame

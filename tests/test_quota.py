@@ -675,6 +675,14 @@ def test_failed_usage_is_a_failed_poll(agy):
     assert record["at"] is None and record["retry_at"] > time.time()
 
 
+def test_failed_usage_does_not_wait_for_credits(agy, monkeypatch):
+    (agy / "usage.json").write_text(json.dumps({"status": "ERROR"}))
+    monkeypatch.setenv("AGY_CREDITS_DELAY", "30")
+    started = time.monotonic()
+    assert quota.ag_reading() is None
+    assert time.monotonic() - started < 2, "credits were awaited after usage failed"
+
+
 def test_late_usage_is_a_failed_poll(agy, monkeypatch):
     monkeypatch.setattr(quota, "AG_QUOTA_TIMEOUT", 0.3)
     monkeypatch.setenv("AGY_USAGE_DELAY", "5")
