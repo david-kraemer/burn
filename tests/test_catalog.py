@@ -4,13 +4,13 @@ import dataclasses
 
 import pytest
 
-from burn import CostSource, ModelSpec
-from burn.catalog import _SPECS, catalog_cost, catalog_spec
+from burn import CostSource, ModelSpec, burn_model_spec
+from burn.catalog import _CLAUDE_SPECS, _GEMINI_SPECS, _GPT_SPECS, _SPECS, catalog_cost
 from burn.model import Usage
 
 
 def prices(model):
-    spec = catalog_spec(model)
+    spec = burn_model_spec(model)
     return spec and (spec.input_per_mtok, spec.output_per_mtok)
 
 
@@ -41,7 +41,7 @@ def prices(model):
     ("  claude-opus-4-1\n", "claude-opus-4-1"),
 ])
 def test_a_name_resolves_to_its_listed_model(model, listed):
-    assert catalog_spec(model) is _SPECS[listed]
+    assert burn_model_spec(model) is _SPECS[listed]
 
 
 @pytest.mark.parametrize(("model", "listed"), [
@@ -55,7 +55,7 @@ def test_a_name_resolves_to_its_listed_model(model, listed):
     ("gemini-2.5-pro-thinking-preview-05-06", "gemini-2.5-pro"),
 ])
 def test_dates_and_qualifiers_peel_off_in_any_order(model, listed):
-    assert catalog_spec(model) is _SPECS[listed]
+    assert burn_model_spec(model) is _SPECS[listed]
 
 
 def test_versions_of_one_family_keep_their_own_price():
@@ -74,20 +74,24 @@ def test_versions_of_one_family_keep_their_own_price():
     ("gpt-7-sol-high", "gpt-6.2-sol"),
 ])
 def test_a_newer_release_takes_its_familys_current_price(model, current):
-    assert catalog_spec(model) is _SPECS[current]
+    assert burn_model_spec(model) is _SPECS[current]
 
 
 @pytest.mark.parametrize("model", [
     "", "?", "high", "unlisted", "gpt-5.5-pro", "gpt-7-sol-pro", "gpt-oss-120b", "gemini-9-flash",
 ])
 def test_an_unknown_model_has_no_price(model, call):
-    assert catalog_spec(model) is None
+    assert burn_model_spec(model) is None
     assert catalog_cost(call(model=model, usage=Usage(input=100))) is None
 
 
 def test_mythos_preview_keeps_its_own_price():
     # The family pattern would match it once "-preview" is peeled off.
     assert prices("claude-mythos-preview") == (25.0, 125.0)
+
+
+def test_no_model_is_in_two_providers_tables():
+    assert len(_SPECS) == len(_CLAUDE_SPECS) + len(_GPT_SPECS) + len(_GEMINI_SPECS)
 
 
 def test_every_spec_is_plausible():

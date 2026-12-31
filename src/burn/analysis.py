@@ -13,7 +13,7 @@ import threading
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 
-from .catalog import CostSource, catalog_cost, catalog_spec
+from .catalog import CostSource, burn_model_spec, catalog_cost
 from .ingest import CLAUDE_ROOT, claude_usage, transcript_records
 from .model import (
     BLOCK,
@@ -419,7 +419,7 @@ def _carry_cost(step: Growth) -> float:
     """
     if (rate := _reconciled_rate(step.source, step.model)) is not None:
         return step.carry * rate / 1e6
-    if (spec := catalog_spec(step.model)) is None:
+    if (spec := burn_model_spec(step.model)) is None:
         return 0.0
     multiple = spec.cache_write_5m_mult + spec.cache_read_mult * step.rereads
     return multiple * spec.input_per_mtok / 1e6

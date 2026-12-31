@@ -277,6 +277,7 @@ a report's lists may be; session rows are never cut).
 | `burn_tools_document(snapshot, query)`, `burn_turns_document`, `burn_cost_document`, `burn_waste_document` | The same reports from a `Snapshot` already read. |
 | `burn_session_document(snapshot, targets, query=None)` | The same, for sessions. |
 | `burn_verify_document(found, at)` | The same, from `Reconciliation` records. |
+| `burn_model_spec(model)` | A model's `ModelSpec`: context window and list price. None if it has no known price. |
 
 To build several reports from one read, sample once with
 `burn.Tailer(remote=False).sample(window)` and call the `_document` functions.
