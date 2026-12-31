@@ -239,8 +239,8 @@ burn verify --json | jq .summary
 Python programs can import the same data from the `burn` package. Public
 functions carry the `burn_` prefix and live at the top level; records keep
 their class names (`burn.Snapshot`, `burn.Query`, …). Submodules are
-implementation detail. The terminal interface is the `burn.tui` subpackage;
-neither `import burn` nor `--json` loads it or `rich`.
+implementation detail. `import burn` does not load the
+terminal interface (see "Package layout").
 
 ```python
 import asyncio
@@ -356,6 +356,16 @@ gaps under 15%.
 An Antigravity session's subagents run as sessions of their own, so its
 `fanout` marks usage that its row does not include. Claude's subagents are
 counted in the session that started them.
+
+## Package layout
+
+`burn.tui` is fully downstream of the rest of `burn`. It imports the library;
+the library must never import it, or `rich`, not even inside a function.
+
+The one exception is the command itself: `burn/cli.py` imports `burn.tui`
+inside the function that draws, and never on a `--json` path. Code that both
+sides need belongs in the library. `tests/test_isolation.py` checks that
+`import burn` and `--json` load neither package.
 
 ## Requirements
 
