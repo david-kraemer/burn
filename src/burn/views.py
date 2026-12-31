@@ -1,4 +1,7 @@
-"""Render the drill-down views: each is a pure function of a snapshot."""
+"""Render the drill-down views: each is a pure function of a snapshot.
+
+The numbers come from :mod:`burn.query`; only their layout is decided here.
+"""
 
 from __future__ import annotations
 
@@ -7,16 +10,7 @@ import collections
 from rich.console import Group, RenderableType
 from rich.text import Text
 
-from .analysis import (
-    call_dollars,
-    calls_attribution,
-    calls_resumes,
-    calls_sessions,
-    calls_waste,
-    rates_blended,
-    rates_solved,
-    transcripts_audit,
-)
+from .analysis import rates_solved, transcripts_audit
 from .format import (
     epoch_stamp,
     model_label,
@@ -27,7 +21,16 @@ from .format import (
     series_sparkline,
     text_trim,
 )
-from .model import CACHE_TTL, Call, Snapshot, Source, Usage, calls_compactions
+from .model import CACHE_TTL, Snapshot, Source
+from .query import (
+    calls_detail,
+    calls_recreation,
+    calls_spend,
+    calls_turns,
+    reconciliations_audit,
+    session_matches,
+    snapshot_attribution,
+)
 from .widgets import widget_bar, widget_columns, widget_grid
 
 __all__ = []
@@ -35,8 +38,8 @@ __all__ = []
 
 def report_tools(snapshot: Snapshot, top: int = 15) -> RenderableType:
     """Show context growth by tool."""
-    blamed = calls_attribution(snapshot.calls, snapshot.tools)
-    if not blamed:
+    blamed = snapshot_attribution(snapshot)
+    if not blamed.tools:
         return Text("No attributable context growth in this window.", style="dim")
 
     table = widget_columns(
@@ -45,8 +48,8 @@ def report_tools(snapshot: Snapshot, top: int = 15) -> RenderableType:
     )
     table.add_column("", width=10, no_wrap=True)
 
-    grand = sum(b.carried for b in blamed)
-    for blame in blamed[:top]:
+    grand = blamed.carried
+    for blame in blamed.tools[:top]:
         share = blame.carried / max(grand, 1)
         table.add_row(
             text_trim(blame.name, 20),
@@ -57,11 +60,11 @@ def report_tools(snapshot: Snapshot, top: int = 15) -> RenderableType:
             f"${blame.cost:.2f}" if blame.cost else "·",
             Text(widget_bar(100 * share, 10), style=percent_tint(100 * share * 2)),
         )
-    added = sum(b.added for b in blamed)
     return Group(
         Text.assemble(
             ("Context burn by tool", "bold"),
-            f"   {number_quantity(added)} added → {number_quantity(grand)} weighted with re-reads",
+            f"   {number_quantity(blamed.added)} added → "
+            f"{number_quantity(grand)} weighted with re-reads",
         ),
         Text(""),
         table,
@@ -76,11 +79,8 @@ def report_tools(snapshot: Snapshot, top: int = 15) -> RenderableType:
 
 def report_turns(snapshot: Snapshot, top: int = 15) -> RenderableType:
     """Show the most expensive prompts."""
-    grouped: dict[tuple[str, str], list[Call]] = collections.defaultdict(list)
-    for call in snapshot.calls:
-        if call.prompt:
-            grouped[(call.session, call.prompt)].append(call)
-    if not grouped:
+    ranked = calls_turns(snapshot.calls)
+    if not ranked:
         return Text("No prompts captured in this window.", style="dim")
 
     table = widget_columns(
@@ -88,22 +88,14 @@ def report_turns(snapshot: Snapshot, top: int = 15) -> RenderableType:
     )
     table.add_column("PROMPT", width=38, no_wrap=True)
 
-    # "Most expensive" is dollars, not tokens: a heavily-used cheap model
-    # can outweigh a pricier one in tokens while costing less. Agents that
-    # record no cost tie at $0; rank those by weight.
-    totals = [
-        (key, items, sum(call_dollars(c) for c in items), sum(c.weight for c in items))
-        for key, items in grouped.items()
-    ]
-    ranked = sorted(totals, key=lambda t: (-t[2], -t[3]))
-    for (session, prompt), items, cost, weight in ranked[:top]:
+    for turn in ranked[:top]:
         table.add_row(
-            epoch_stamp(items[0].at),
-            session,
-            str(len(items)),
-            Text(number_quantity(weight), style="bold"),
-            f"${cost:.2f}" if cost else "·",
-            text_trim(" ".join(prompt.split()), 38),
+            epoch_stamp(turn.when),
+            turn.session,
+            str(turn.calls),
+            Text(number_quantity(turn.weight), style="bold"),
+            f"${turn.cost:.2f}" if turn.cost else "·",
+            text_trim(" ".join(turn.prompt.split()), 38),
         )
     return Group(Text("Most expensive turns", style="bold"), Text(""), table)
 
@@ -112,27 +104,26 @@ def report_session(snapshot: Snapshot, target: str | None) -> RenderableType:
     """Show context, cache use, and tools for one session."""
     if not target:
         return Text("Usage: burn session <session-id-prefix>", style="dim")
-    items = [c for c in snapshot.calls if c.session.startswith(target)]
+    items = [c for c in snapshot.calls if session_matches(c.session, target)]
     if not items:
         return Text(f"No calls for session {target!r} in this window.", style="dim")
 
-    total = sum((c.usage for c in items), Usage())
-    hit = 100 * total.cache_read / max(total.prefix, 1)
-    money = sum(call_dollars(c) for c in items)
-    # Context belongs to the main thread; subagent requests have their own.
-    own = [c for c in items if not c.sidechain] or items
-    peak = max(c.prefix for c in own)
+    detail = calls_detail(items)
+    used = detail.usage
     models: dict[str, float] = collections.defaultdict(float)
-    for call in items:
-        models[model_label(call.model)] += call.weight
+    for entry in used.models:
+        models[model_label(entry.model)] += entry.weight
 
     facts = [
-        ("session", f"{items[0].session}  ·  {items[0].project}  ·  {items[0].source}"),
-        ("span", f"{seconds_span(items[-1].at - items[0].at)} over {len(items)} calls"),
-        ("weighted", number_quantity(total.weight) + (f"  (~${money:.2f})" if money else "")),
-        ("context", f"{number_quantity(own[-1].prefix)} now, peak {number_quantity(peak)}"),
-        ("cache", f"{hit:.0f}% hits, {number_quantity(total.cache_write)} re-created"),
-        ("thinking", number_quantity(sum(c.thinking for c in items))),
+        ("session", f"{detail.session}  ·  {detail.projects[0]}  ·  {detail.source}"),
+        ("span", f"{seconds_span(used.last - used.first)} over {used.calls} calls"),
+        (
+            "weighted",
+            number_quantity(used.weight) + (f"  (~${used.cost:.2f})" if used.cost else ""),
+        ),
+        ("context", f"{number_quantity(detail.ctx)} now, peak {number_quantity(detail.peak)}"),
+        ("cache", f"{used.cache:.0f}% hits, {number_quantity(used.cache_write)} re-created"),
+        ("thinking", number_quantity(used.think)),
         (
             "models",
             ", ".join(
@@ -141,19 +132,19 @@ def report_session(snapshot: Snapshot, target: str | None) -> RenderableType:
             ),
         ),
     ]
-    if collapses := calls_compactions(own):
-        facts.append(("compactions", f"{collapses} (context discarded and rebuilt)"))
-    if any(c.fanout for c in items):
+    if detail.compactions:
+        facts.append(("compactions", f"{detail.compactions} (context discarded and rebuilt)"))
+    if used.fanout:
         # Claude folds subagent transcripts into the parent session. Antigravity
         # writes each subagent its own brain/<uuid>/ conversation.
         where = (
             "subagents run as their own sessions, listed separately"
-            if items[0].source == Source.ANTIGRAVITY
+            if detail.source == Source.ANTIGRAVITY
             else "subagent transcripts are counted in this session"
         )
         facts.append(("fan-out", Text(f"yes — {where}", "yellow")))
 
-    curve = series_resample([float(c.prefix) for c in own], 56)
+    curve = series_resample([float(tokens) for tokens in detail.contexts], 56)
     low, high = min(curve), max(curve)
     return Group(
         Text("Session detail", style="bold"),
@@ -176,20 +167,12 @@ def report_cost(snapshot: Snapshot, window: int) -> RenderableType:
     for model, (rate, samples) in sorted(rates_solved().items()):
         table.add_row(model_label(model), f"{rate:.2f}", str(samples))
 
-    spent: dict[tuple[str, str], list[float]] = collections.defaultdict(lambda: [0.0, 0.0])
-    for call in snapshot.calls:
-        entry = spent[(call.source, call.project)]
-        entry[0] += call.weight
-        entry[1] += call_dollars(call)
-
     spend = widget_columns([("PROJECT", 24)], [("WEIGHT", 8), ("COST", 8)])
-    # Agents that record no cost tie at $0; rank those by weight.
-    ranked = sorted(spent.items(), key=lambda kv: (-kv[1][1], -kv[1][0]))
-    for (source, project), (weight, money) in ranked[:15]:
+    for entry in calls_spend(snapshot.calls)[:15]:
         spend.add_row(
-            f"{source}  {text_trim(project, 20)}",
-            number_quantity(weight),
-            f"${money:.2f}" if money else "·",
+            f"{entry.source}  {text_trim(entry.project, 20)}",
+            number_quantity(entry.weight),
+            f"${entry.cost:.2f}" if entry.cost else "·",
         )
 
     return Group(
@@ -211,7 +194,8 @@ def report_cost(snapshot: Snapshot, window: int) -> RenderableType:
 
 def report_waste(snapshot: Snapshot) -> RenderableType:
     """Show cache tokens recreated after idle periods."""
-    summary = calls_waste(snapshot.calls, CACHE_TTL)
+    report = calls_recreation(snapshot.calls)
+    summary = report.waste
     if not summary.total:
         return Text("No cache re-creation in this window.", style="dim")
 
@@ -227,8 +211,7 @@ def report_waste(snapshot: Snapshot) -> RenderableType:
             ),
             (
                 "idle premium",
-                f"{number_quantity(summary.premium)} weighted tokens, "
-                f"~${summary.premium * rates_blended():.2f}",
+                f"{number_quantity(summary.premium)} weighted tokens, ~${report.premium_cost:.2f}",
             ),
             (
                 "",
@@ -244,21 +227,12 @@ def report_waste(snapshot: Snapshot) -> RenderableType:
     tiers = widget_columns(
         [("SESSION", 12)], [("5m TIER", 9), ("1h TIER", 9), ("IDLE RESUMES", 13)]
     )
-    grouped = calls_sessions(snapshot.calls)
-    ranked = sorted(
-        (
-            (name, items)
-            for name, items in grouped.items()
-            if any(c.usage.cache_write for c in items)
-        ),
-        key=lambda kv: -sum(c.usage.cache_write for c in kv[1]),
-    )
-    for name, items in ranked[:10]:
+    for entry in report.sessions[:10]:
         tiers.add_row(
-            name,
-            number_quantity(sum(c.cache_5m for c in items)),
-            number_quantity(sum(c.cache_1h for c in items)),
-            str(calls_resumes(items, CACHE_TTL)),
+            entry.session,
+            number_quantity(entry.cache_5m),
+            number_quantity(entry.cache_1h),
+            str(entry.resumes),
         )
 
     return Group(
@@ -278,14 +252,14 @@ def report_waste(snapshot: Snapshot) -> RenderableType:
 
 def report_audit(threshold: float = 15.0) -> RenderableType:
     """Compare observed tokens with Claude's billed totals."""
-    found = transcripts_audit()
-    if not found:
+    audit = reconciliations_audit(transcripts_audit())
+    if not audit.entries:
         return Text("No closed sessions with cost-state records yet.", style="dim")
 
     table = widget_columns([("SESSION", 12)], [("OBSERVED", 9), ("BILLED", 9), ("UNSEEN", 7)])
     table.add_column("LIKELY CAUSE", width=24, no_wrap=True)
     # unseen > 0: burn saw fewer tokens than billed. < 0: burn overcounts.
-    for entry in sorted(found, key=lambda r: -abs(r.unseen)):
+    for entry in audit.entries:
         if abs(entry.unseen) < threshold:
             continue
         cause = (
@@ -301,14 +275,12 @@ def report_audit(threshold: float = 15.0) -> RenderableType:
             cause,
         )
 
-    gaps = sorted(entry.unseen for entry in found)
-    worst = max(gaps, key=abs)
     return Group(
         table,
         Text(""),
         Text(
-            f"{len(gaps)} closed sessions · median unseen {gaps[len(gaps) // 2]:.1f}% "
-            f"· worst {worst:.0f}%",
+            f"{len(audit.entries)} closed sessions · median unseen {audit.median:.1f}% "
+            f"· worst {audit.worst:.0f}%",
             style="bold",
         ),
     )

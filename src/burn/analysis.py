@@ -28,7 +28,7 @@ from .model import (
     calls_threads,
 )
 
-__all__ = []
+__all__ = ["Reconciliation"]
 
 RATES_CACHE = pathlib.Path.home() / ".cache" / "burn" / "rates.json"
 RATES_TTL = 86400

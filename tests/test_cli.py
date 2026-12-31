@@ -106,9 +106,90 @@ def test_follow_without_json_is_rejected():
         main(["--follow"])
 
 
-def test_json_with_a_detail_view_is_rejected():
-    with pytest.raises(SystemExit):
-        main(["tools", "--json"])
+@pytest.fixture
+def sampled(monkeypatch, busy):
+    """Every command reads ``busy``; none reads the disk."""
+    from burn import cli
+
+    async def sample(self, window, settle=0.0):
+        return busy
+
+    monkeypatch.setattr(cli.Tailer, "sample", sample)
+
+
+def document(capsys, *argv):
+    import json
+
+    main([*argv, "--json"])
+    return json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize(("argv", "key"), [
+    (["tools"], "tools"), (["turns"], "turns"), (["session", "aaa"], "sessions"),
+    (["cost"], "projects"), (["waste"], "sessions"), (["verify"], "sessions"),
+    (["--no-remote"], "sessions"),
+])
+def test_every_view_prints_json(argv, key, sampled, capsys):
+    doc = document(capsys, *argv)
+    assert doc["schema"] == 2 and doc["at"] and isinstance(doc[key], list)
+    assert argv == ["verify"] or doc["window_minutes"] == 300
+
+
+def test_every_view_is_covered_by_the_json_dispatch(sampled, capsys):
+    for name in VIEWS:
+        assert document(capsys, name, *(["aaa"] if name == "session" else ["--no-remote"]))
+
+
+def test_session_json_takes_several_targets(sampled, capsys):
+    doc = document(capsys, "session", "aaa", "bbb", "zzz")
+    assert doc["matched"] == {"aaa": ["aaa"], "bbb": ["bbb"], "zzz": []}
+    assert len(doc["sessions"]) == 2
+
+
+def test_json_reports_apply_the_filters(sampled, capsys):
+    assert [t["session"] for t in document(capsys, "turns", "--source", "cc")["turns"]] == ["aaa"]
+    assert document(capsys, "turns", "--source", "cx")["turns"] == []
+    spent = document(capsys, "cost", "--project", "spade")["projects"]
+    assert [entry["project"] for entry in spent] == ["spade"]
+    rows = document(capsys, "--no-remote", "--project", "burn")["sessions"]
+    assert [row["session"] for row in rows] == ["aaa"]
+
+
+@pytest.mark.parametrize(("argv", "reason"), [
+    (["tools", "--json", "--follow"], "--follow streams the live view"),
+    (["session", "--json"], "at least one session ID"),
+    (["session", "", "--json"], "none may be blank"),
+    (["session", "aaa", "", "--json"], "none may be blank"),
+    (["tools", "aaa", "--json"], "session IDs apply to 'session'"),
+    (["tools", "aaa", "bbb"], "session IDs apply to 'session'"),
+    (["verify", "--project", "burn"], "--project does not apply"),
+    (["--project", "burn"], "--project does not apply"),
+])
+def test_arguments_that_conflict_are_explained(argv, reason, sampled, capsys):
+    with pytest.raises(SystemExit) as stopped:
+        main(argv)
+    assert stopped.value.code == 2
+    captured = capsys.readouterr()
+    assert reason in captured.err and captured.out == ""
+
+
+def test_session_without_a_target_prints_usage_in_text(sampled, capsys):
+    main(["session"])
+    assert capsys.readouterr().out == "Usage: burn session <session-id-prefix>\n"
+
+
+def test_session_text_draws_each_target_as_it_draws_one(sampled, capsys):
+    def text(*argv):
+        main(["session", *argv])
+        return capsys.readouterr().out
+
+    assert text("aaa", "bbb", "zzz") == "\n".join([text("aaa"), text("bbb"), text("zzz")])
+
+
+def test_the_project_flag_narrows_the_text_views(sampled, capsys):
+    main(["cost", "--project", "spade"])
+    out = capsys.readouterr().out
+    assert "spade" in out and "burn" not in out
 
 
 def test_json_keeps_the_sort_flag(monkeypatch, capsys, busy):

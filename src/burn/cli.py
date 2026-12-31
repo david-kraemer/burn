@@ -3,12 +3,13 @@
     burn                 live session monitor
     burn tools           context growth by tool
     burn turns           most expensive prompts
-    burn session <id>    session detail
+    burn session <id>... session detail
     burn cost            estimated spend
     burn waste           cache re-creation
     burn verify          compare observed and billed Claude tokens
     burn --json          one snapshot as JSON: quota windows and per-session rows
     burn --json --follow one compact JSON document per line, every --interval
+    burn <view> --json   any view above as one JSON document
 
 One-shot views print plain ASCII text, without colour, when stdout is not a
 terminal, or with --plain.
@@ -23,15 +24,27 @@ import io
 import json
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
-from rich.console import Console, RenderableType
+from rich.console import Console, Group, RenderableType
+from rich.text import Text
 
-from .api import SETTLE, burn_documents, burn_latest
+from .api import (
+    SETTLE,
+    burn_cost,
+    burn_documents,
+    burn_latest,
+    burn_session,
+    burn_tools,
+    burn_turns,
+    burn_verify,
+    burn_waste,
+)
 from .app import console_monitor
 from .dashboard import snapshot_dashboard
 from .ingest import Tailer
 from .model import Snapshot, Source
+from .query import Query, query_snapshot, query_whole
 from .state import SORTS, View
 from .views import (
     report_audit,
@@ -84,10 +97,8 @@ def main(argv: list[str] | None = None) -> None:
     args = spec.parse_args(argv)
     # Parsed as text so a bad value lists the choices; held as the enum after.
     args.source = Source(args.source) if args.source else None
-    if args.follow and not args.json:
-        spec.error("--follow needs --json")
-    if args.json and args.view != LIVE:
-        spec.error(f"--json prints the live view's data; it does not apply to {args.view!r}")
+    if problem := _conflict(args):
+        spec.error(problem)
     view = View(
         window=args.window,
         interval=args.interval,
@@ -120,6 +131,23 @@ if __name__ == "__main__":
 
 
 # -------------------------------------------------------------------- internals
+
+
+def _conflict(args: argparse.Namespace) -> str | None:
+    """Say why these arguments do not go together, if they do not."""
+    live, session = args.view == LIVE, args.view == "session"
+    if args.follow and not args.json:
+        return "--follow needs --json"
+    if args.follow and not live:
+        return f"--follow streams the live view; it does not apply to {args.view!r}"
+    if args.json and session and not (args.target and all(t.strip() for t in args.target)):
+        return "session --json needs at least one session ID prefix, and none may be blank"
+    # One stray word was always ignored in text; JSON must not look filtered by it.
+    if not session and (len(args.target) > 1 or (args.json and args.target)):
+        return f"session IDs apply to 'session', not {args.view!r}"
+    if args.project is not None and (args.view == "verify" or (live and not args.json)):
+        return f"--project does not apply to {args.view!r}" + (" without --json" if live else "")
+    return None
 
 
 def _positive(kind: type, text: str, noun: str) -> int | float:
@@ -160,7 +188,9 @@ def _parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     spec.add_argument("view", nargs="?", default=LIVE, choices=VIEWS)
-    spec.add_argument("target", nargs="?", help="session ID prefix")
+    spec.add_argument(
+        "target", nargs="*", help="with session: one or more session IDs or ID prefixes"
+    )
     spec.add_argument(
         "--window", type=_positive_minutes, default=300, help="history in minutes (default: 300)"
     )
@@ -182,12 +212,16 @@ def _parser() -> argparse.ArgumentParser:
     )
     spec.add_argument("--source", choices=[s.value for s in Source], help="show one agent only")
     spec.add_argument(
-        "--json", action="store_true", help="print one snapshot as JSON for other programs"
+        "--project",
+        help="show one project only, by exact name (not the live screen or verify); "
+        "tools, session and waste keep whole sessions that ran in it",
     )
+    spec.add_argument("--json", action="store_true", help="print the view as one JSON document")
     spec.add_argument(
         "--follow",
         action="store_true",
-        help="with --json: print a document per line every --interval seconds until stopped",
+        help="with --json, live view only: print a document per line every --interval "
+        "seconds until stopped",
     )
     spec.add_argument(
         "--plain",
@@ -241,12 +275,36 @@ def _plain(renderable: RenderableType) -> str:
     return "".join(line.rstrip() + "\n" for line in lines)
 
 
-async def _dump(args: argparse.Namespace) -> None:
-    """Print quota windows and per-session rows as one JSON document."""
-    doc = await burn_latest(
-        args.window, source=args.source, sort=args.sort, remote=not args.no_remote
+def _query(args: argparse.Namespace) -> Query:
+    """The data the arguments ask for."""
+    return Query(
+        window=args.window,
+        source=args.source,
+        project=args.project,
+        sort=args.sort,
+        top=args.top,
     )
-    print(json.dumps(doc))
+
+
+async def _dump(args: argparse.Namespace) -> None:
+    """Print the requested view as one JSON document."""
+    query = _query(args)
+    chosen: dict[str, Callable[[], Awaitable[dict]]] = {
+        LIVE: lambda: burn_latest(
+            args.window,
+            source=args.source,
+            project=args.project,
+            sort=args.sort,
+            remote=not args.no_remote,
+        ),
+        "tools": lambda: burn_tools(query),
+        "turns": lambda: burn_turns(query),
+        "session": lambda: burn_session(args.target, query),
+        "cost": lambda: burn_cost(query),
+        "waste": lambda: burn_waste(query),
+        "verify": burn_verify,
+    }
+    print(json.dumps(await chosen[args.view]()))
 
 
 async def _follow(args: argparse.Namespace) -> None:
@@ -255,6 +313,7 @@ async def _follow(args: argparse.Namespace) -> None:
         args.window,
         interval=args.interval,
         source=args.source,
+        project=args.project,
         sort=args.sort,
         remote=not args.no_remote,
     ):
@@ -270,12 +329,22 @@ def _render(
         return snapshot_dashboard(snapshot, view, height)
     if args.view == "verify":
         return report_audit()
-    narrowed = snapshot.since(view.seconds).from_agent(view.source)
+    query = _query(args)
+    exact, whole = query_snapshot(query, snapshot), query_whole(query, snapshot)
     chosen: dict[str, Callable[[], RenderableType]] = {
-        "tools": lambda: report_tools(narrowed, args.top),
-        "turns": lambda: report_turns(narrowed, args.top),
-        "session": lambda: report_session(narrowed, args.target),
-        "cost": lambda: report_cost(narrowed, args.window),
-        "waste": lambda: report_waste(narrowed),
+        "tools": lambda: report_tools(whole, args.top),
+        "turns": lambda: report_turns(exact, args.top),
+        "session": lambda: _details(whole, args.target),
+        "cost": lambda: report_cost(exact, args.window),
+        "waste": lambda: report_waste(whole),
     }
     return chosen[args.view]()
+
+
+def _details(snapshot: Snapshot, targets: list[str]) -> RenderableType:
+    """One detail report per target, separated by a blank line."""
+    first, *others = targets or [None]
+    drawn = [report_session(snapshot, first)]
+    for target in others:
+        drawn += [Text(""), report_session(snapshot, target)]
+    return Group(*drawn)

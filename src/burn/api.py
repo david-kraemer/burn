@@ -1,7 +1,10 @@
-"""Burn's data for other programs: one snapshot document, or a stream of them.
+"""Burn's data for other programs, as documents of plain data.
 
-The document is plain data (dicts, lists, numbers, strings), the same shape
-``burn --json`` prints. A long-running consumer should iterate
+Every document is made of dicts, lists, numbers and strings, the same shape
+``burn --json`` or ``burn <command> --json`` prints.
+
+The snapshot document holds quota and one row per session. A long-running
+consumer should iterate
 :func:`burn_documents`: it keeps one :class:`~burn.ingest.Tailer`, so each
 document reads only the bytes appended since the last one, and quota is
 requested no more often than the shared cache allows.
@@ -14,6 +17,21 @@ requested no more often than the shared cache allows.
     async def watch():
         async for doc in burn.burn_documents(window=60, interval=5):
             ...
+
+The report documents each answer one question about a :class:`~burn.query.Query`:
+
+    query = burn.Query(window=1440, project="burn")
+    asyncio.run(burn.burn_tools(query))
+    asyncio.run(burn.burn_session(["01a2cc27", "7f3e"]))
+
+``burn_tools(query)`` reads the transcripts and returns the document;
+``burn_tools_document(snapshot, query)`` builds it from a snapshot already
+read, so one :meth:`Tailer.sample <burn.ingest.Tailer.sample>` can serve
+several documents. The snapshot must reach back at least ``query.window``
+minutes. Reports never request quota.
+
+Each report document carries ``schema`` and ``at``, and a ``totals`` (for
+``burn_verify``, ``summary``) computed before ``Query.top`` cuts the lists.
 
 Fields may be added; existing ones keep their names and meaning.
 ``BURN_SCHEMA`` changes only when a field is removed or redefined.
@@ -43,15 +61,54 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 
-from .analysis import rates_ready
+from .analysis import (
+    Reconciliation,
+    calls_sessions,
+    rates_ready,
+    rates_solved,
+    transcripts_audit,
+)
 from .ingest import Tailer
-from .model import Reading, Snapshot
+from .model import CACHE_TTL, Reading, Snapshot
+from .query import (
+    Detail,
+    Query,
+    Rollup,
+    calls_detail,
+    calls_recreation,
+    calls_rollup,
+    calls_spend,
+    calls_turns,
+    query_rows,
+    query_snapshot,
+    query_whole,
+    reconciliations_audit,
+    snapshot_attribution,
+    targets_sessions,
+)
 from .quota import AG_QUOTA_TIMEOUT, QUOTA_TIMEOUT
-from .state import View, view_rows
+from .state import View
 
-__all__ = ["BURN_SCHEMA", "burn_document", "burn_documents", "burn_latest"]
+__all__ = [
+    "BURN_SCHEMA",
+    "burn_cost",
+    "burn_cost_document",
+    "burn_document",
+    "burn_documents",
+    "burn_latest",
+    "burn_session",
+    "burn_session_document",
+    "burn_tools",
+    "burn_tools_document",
+    "burn_turns",
+    "burn_turns_document",
+    "burn_verify",
+    "burn_verify_document",
+    "burn_waste",
+    "burn_waste_document",
+]
 
 BURN_SCHEMA = 2
 
@@ -59,21 +116,26 @@ BURN_SCHEMA = 2
 SETTLE = max(QUOTA_TIMEOUT, AG_QUOTA_TIMEOUT)
 
 
+# ------------------------------------------------------------------- snapshots
+
+
 async def burn_latest(
-    window: int = 300, *, source: str | None = None, sort: str = "weight", remote: bool = True
+    window: int = 300,
+    *,
+    source: str | None = None,
+    project: str | None = None,
+    sessions: Sequence[str] = (),
+    sort: str = "weight",
+    remote: bool = True,
 ) -> dict:
     """One document. With ``remote``, wait up to the request deadline for quota data.
 
-    ``source`` keeps one agent's sessions ("cc", "cx" or "ag"); ``sort`` names the
-    session field to order by, largest first.
+    ``source`` keeps one agent's sessions ("cc", "cx" or "ag"), ``project`` one
+    project's, and ``sessions`` those with the given IDs or prefixes. ``sort``
+    names the session field to order by, largest first.
     """
-    tailer = Tailer(remote=remote)
-    try:
-        snapshot = await tailer.sample(window, settle=SETTLE if remote else 0.0)
-        await rates_ready()
-    finally:
-        tailer.close()
-    return burn_document(snapshot, View(window=window, source=source, sort=sort))
+    query = Query(window=window, source=source, project=project, sessions=sessions, sort=sort)
+    return burn_document(await _sampled(window, remote=remote), query)
 
 
 async def burn_documents(
@@ -81,6 +143,8 @@ async def burn_documents(
     *,
     interval: float = 2.0,
     source: str | None = None,
+    project: str | None = None,
+    sessions: Sequence[str] = (),
     sort: str = "weight",
     remote: bool = True,
 ) -> AsyncIterator[dict]:
@@ -90,8 +154,8 @@ async def burn_documents(
     never wait: a quota request runs in the background and its answer appears
     in the first document sampled after it lands.
     """
+    query = Query(window=window, source=source, project=project, sessions=sessions, sort=sort)
     tailer = Tailer(remote=remote)
-    view = View(window=window, interval=interval, source=source, sort=sort)
     settle = SETTLE if remote else 0.0
     try:
         while True:
@@ -99,23 +163,236 @@ async def burn_documents(
             snapshot = await tailer.sample(window, settle=settle)
             await rates_ready()
             settle = 0.0
-            yield burn_document(snapshot, view)
+            yield burn_document(snapshot, query)
             await asyncio.sleep(max(0.0, due - time.monotonic()))
     finally:
         tailer.close()
 
 
-def burn_document(snapshot: Snapshot, view: View) -> dict:
-    """The machine-readable form of a snapshot: what the live view shows, as data."""
+def burn_document(snapshot: Snapshot, query: Query | View) -> dict:
+    """The machine-readable form of a snapshot: what the live view shows, as data.
+
+    Accepts a :class:`~burn.state.View` too, and uses its query.
+    """
+    if isinstance(query, View):
+        query = query.query
     return {
         "schema": BURN_SCHEMA,
         "at": snapshot.at,
-        "window_minutes": view.window,
-        "source": view.source,
+        "window_minutes": query.window,
+        "source": query.source,
         "quotas": {
             source.value: _quota_document(reading) for source, reading in snapshot.quotas.items()
         },
-        "sessions": [dataclasses.asdict(row) for row in view_rows(view, snapshot)],
+        "sessions": [dataclasses.asdict(row) for row in query_rows(query, snapshot)],
+    }
+
+
+# --------------------------------------------------------------------- reports
+
+
+async def burn_tools(query: Query | None = None) -> dict:
+    """Read the transcripts and report context growth by tool."""
+    return await _reported(burn_tools_document, query)
+
+
+async def burn_turns(query: Query | None = None) -> dict:
+    """Read the transcripts and report the most expensive prompts."""
+    return await _reported(burn_turns_document, query)
+
+
+async def burn_session(targets: str | Sequence[str], query: Query | None = None) -> dict:
+    """Read the transcripts and report the sessions with the given IDs or prefixes."""
+    query = _targeted(targets, query)
+    return burn_session_document(await _sampled(query.window), query.sessions, query)
+
+
+async def burn_cost(query: Query | None = None) -> dict:
+    """Read the transcripts and report solved rates and spend by project."""
+    return await _reported(burn_cost_document, query)
+
+
+async def burn_waste(query: Query | None = None) -> dict:
+    """Read the transcripts and report cache re-creation."""
+    return await _reported(burn_waste_document, query)
+
+
+async def burn_verify() -> dict:
+    """Read every closed Claude session and compare observed with billed tokens."""
+    at = time.time()
+    return burn_verify_document(await asyncio.to_thread(transcripts_audit), at)
+
+
+def burn_tools_document(snapshot: Snapshot, query: Query) -> dict:
+    """Context growth and carried cost by tool. ``project`` selects whole sessions."""
+    growth = snapshot_attribution(query_whole(query, snapshot))
+    return {
+        **_heading(snapshot, query),
+        "totals": {
+            "tools": len(growth.tools),
+            "added": growth.added,
+            "carried": growth.carried,
+            "cost": growth.cost,
+        },
+        "tools": [dataclasses.asdict(blame) for blame in growth.tools[: query.top]],
+    }
+
+
+def burn_turns_document(snapshot: Snapshot, query: Query) -> dict:
+    """Prompts by cost, most expensive first, each with its full text."""
+    turns = calls_turns(query_snapshot(query, snapshot).calls)
+    return {
+        **_heading(snapshot, query),
+        "totals": {
+            "turns": len(turns),
+            "calls": sum(t.calls for t in turns),
+            "weight": sum(t.weight for t in turns),
+            "cost": sum(t.cost for t in turns),
+        },
+        "turns": [dataclasses.asdict(turn) for turn in turns[: query.top]],
+    }
+
+
+def burn_session_document(
+    snapshot: Snapshot, targets: str | Sequence[str], query: Query | None = None
+) -> dict:
+    """Every session matching a target, in detail and summed.
+
+    ``matched`` maps each target to the sessions it found, empty when it found
+    none. ``targets`` replaces ``query.sessions``. ``project`` selects whole
+    sessions.
+    """
+    query = _targeted(targets, query)
+    chosen = query_whole(query, snapshot)
+    grouped = calls_sessions(chosen.calls)
+    details = sorted(map(calls_detail, grouped.values()), key=lambda d: -d.usage.weight)
+    sessions = []
+    for detail in details:
+        own = dataclasses.replace(chosen, calls=tuple(grouped[detail.session]))
+        blamed = snapshot_attribution(own).tools[: query.top]
+        sessions.append(
+            {**_detail_document(detail), "tools": [dataclasses.asdict(blame) for blame in blamed]}
+        )
+    return {
+        **_heading(snapshot, query),
+        "matched": targets_sessions(query.sessions, chosen.calls),
+        "totals": {
+            "sessions": len(sessions),
+            "compactions": sum(d.compactions for d in details),
+            **_rollup_document(calls_rollup(chosen.calls)),
+        },
+        "sessions": sessions,
+    }
+
+
+def burn_cost_document(snapshot: Snapshot, query: Query) -> dict:
+    """Solved dollars per weighted megatoken by model, and spend by project."""
+    spent = calls_spend(query_snapshot(query, snapshot).calls)
+    return {
+        **_heading(snapshot, query),
+        "rates": [
+            {"model": model, "dollars_per_weighted_mtok": rate, "samples": samples}
+            for model, (rate, samples) in sorted(rates_solved().items())
+        ],
+        "totals": {
+            "projects": len(spent),
+            "calls": sum(s.calls for s in spent),
+            "weight": sum(s.weight for s in spent),
+            "cost": sum(s.cost for s in spent),
+        },
+        "projects": [dataclasses.asdict(entry) for entry in spent[: query.top]],
+    }
+
+
+def burn_waste_document(snapshot: Snapshot, query: Query) -> dict:
+    """Cache re-creation after idling and in flow. ``project`` selects whole sessions."""
+    report = calls_recreation(query_whole(query, snapshot).calls)
+    return {
+        **_heading(snapshot, query),
+        "idle_seconds": CACHE_TTL,
+        "totals": {
+            "sessions": len(report.sessions),
+            "idle_tokens": report.waste.idle_tokens,
+            "idle_events": report.waste.idle_events,
+            "churn_tokens": report.waste.churn_tokens,
+            "premium_tokens": report.waste.premium,
+            "premium_cost": report.premium_cost,
+        },
+        "sessions": [dataclasses.asdict(entry) for entry in report.sessions[: query.top]],
+    }
+
+
+def burn_verify_document(found: Iterable[Reconciliation], at: float) -> dict:
+    """Reconciled sessions, widest gap first. Covers all history, so names no window."""
+    audit = reconciliations_audit(found)
+    return {
+        "schema": BURN_SCHEMA,
+        "at": at,
+        "summary": {"count": len(audit.entries), "median": audit.median, "worst": audit.worst},
+        "sessions": [
+            {**dataclasses.asdict(entry), "unseen": entry.unseen} for entry in audit.entries
+        ],
+    }
+
+
+# -------------------------------------------------------------------- internals
+
+
+async def _sampled(window: int, *, remote: bool = False) -> Snapshot:
+    """Read the transcripts once and solve the billing rates every document prices with.
+
+    With ``remote``, wait for quota data too.
+    """
+    tailer = Tailer(remote=remote)
+    try:
+        snapshot = await tailer.sample(window, settle=SETTLE if remote else 0.0)
+        await rates_ready()
+    finally:
+        tailer.close()
+    return snapshot
+
+
+async def _reported(build: Callable[[Snapshot, Query], dict], query: Query | None) -> dict:
+    query = query or Query()
+    return build(await _sampled(query.window), query)
+
+
+def _targeted(targets: str | Sequence[str], query: Query | None) -> Query:
+    """The query narrowed to ``targets``; one ID may be given bare."""
+    sessions = (targets,) if isinstance(targets, str) else tuple(targets)
+    if not sessions:
+        raise ValueError("name at least one session ID")
+    return dataclasses.replace(query or Query(), sessions=sessions)
+
+
+def _heading(snapshot: Snapshot, query: Query) -> dict:
+    """The fields every windowed report opens with."""
+    return {
+        "schema": BURN_SCHEMA,
+        "at": snapshot.at,
+        "window_minutes": query.window,
+        "source": query.source,
+        "project": query.project,
+    }
+
+
+def _detail_document(detail: Detail) -> dict:
+    return {
+        "session": detail.session,
+        "source": detail.source,
+        "projects": list(detail.projects),
+        "ctx": detail.ctx,
+        "peak": detail.peak,
+        "compactions": detail.compactions,
+        **_rollup_document(detail.usage),
+    }
+
+
+def _rollup_document(rollup: Rollup) -> dict:
+    # asdict keeps a tuple a tuple; a document holds only what JSON does.
+    return {
+        **dataclasses.asdict(rollup),
+        "models": [dataclasses.asdict(entry) for entry in rollup.models],
     }
 
 
