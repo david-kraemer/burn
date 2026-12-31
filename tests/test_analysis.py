@@ -13,16 +13,16 @@ from burn.analysis import (
     _cached_rates,
     _save_rates,
     call_cost,
-    call_dollars,
     calls_attribution,
     calls_block,
+    calls_cost,
     calls_lanes,
     calls_resumes,
     calls_waste,
+    costs_total,
     snapshot_table,
 )
-from burn.catalog import CostSource
-from burn.model import BLOCK, Snapshot, Source, Usage
+from burn.model import BLOCK, CostSource, Snapshot, Source, Usage
 
 
 def growing(call, prefixes, session="s1", start=0.0, step=10.0, output=0):
@@ -340,10 +340,46 @@ def test_a_claude_model_with_no_solved_rate_is_estimated(call, solved):
 def test_a_model_with_no_price_has_no_cost(call, tool):
     made = call(model="unlisted", usage=Usage(input=1_000_000))
     assert call_cost(made) == (None, None)
-    assert call_dollars(made) == 0.0
     calls = [call(at=at, model="unlisted", usage=Usage(cache_read=size))
              for at, size in ((0.0, 0), (10.0, 100))]
-    assert calls_attribution(calls, [tool(5, "Read")])[0].cost == 0.0
+    (blame,) = calls_attribution(calls, [tool(5, "Read")])
+    assert (blame.cost, blame.cost_source) == (None, None)
+
+
+BILLED, LISTED, UNKNOWN = "claude-opus-5-6", "claude-sonnet-5-5", "unlisted"
+
+
+@pytest.mark.parametrize(("models", "expected"), [
+    ([], (0.0, None)),
+    ([BILLED, BILLED], (6.0, CostSource.RECONCILED)),
+    ([LISTED], (2.0, CostSource.ESTIMATED)),
+    ([BILLED, LISTED], (5.0, CostSource.ESTIMATED)),
+    ([BILLED, UNKNOWN], (3.0, CostSource.ESTIMATED)),
+    ([LISTED, UNKNOWN], (2.0, CostSource.ESTIMATED)),
+    ([UNKNOWN, UNKNOWN], (None, None)),
+])
+def test_a_sum_is_only_as_certain_as_its_parts(call, solved, models, expected):
+    calls = [call(model=model, usage=Usage(input=1_000_000)) for model in models]
+    assert calls_cost(calls) == expected
+    if calls:  # Totals of totals, as reports make them, come to the same.
+        assert costs_total([calls_cost(calls[:1]), *map(call_cost, calls[1:])]) == expected
+
+
+def test_the_idle_premium_is_priced_for_the_agent_that_paid_it(call, solved):
+    def idled(session, **kwargs):
+        write = Usage(cache_write=1_000_000)
+        return [call(at=at, session=session, usage=write, **kwargs) for at in (0.0, 1000.0)]
+
+    billed = idled("a", model=BILLED)
+    codex = idled("b", model="gpt-6.2-sol", source=Source.CODEX)
+    dollars = {"billed": (1.25 - 0.1) * 3.0, "codex": (1.25 - 0.05) * 2.0}
+    waste = calls_waste(billed, 300)
+    assert (waste.premium_cost, waste.cost_source) == (
+        pytest.approx(dollars["billed"]), CostSource.RECONCILED)
+    waste = calls_waste(billed + codex, 300)
+    assert (waste.premium_cost, waste.cost_source) == (
+        pytest.approx(sum(dollars.values())), CostSource.ESTIMATED)
+    assert calls_waste(idled("c", model=UNKNOWN), 300).premium_cost is None
 
 
 def test_solved_rates_price_the_sessions_they_came_from_exactly(call):

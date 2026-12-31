@@ -142,6 +142,17 @@ def test_a_fan_out_session_is_marked(snapshot, call):
     assert "aaa⑂" in plain(snapshot_dashboard(marked, View()))
 
 
+def test_session_columns_shorten_the_id(snapshot, call):
+    """A whole ID is too long for a column. The detail view has room for a whole one."""
+    whole = "01a252d4-6a29-70d2-9e78-bad17fc6baf1"
+    shown = snapshot(calls=[call(at=at, session=whole, prompt="ask", fanout=True,
+                                 usage=Usage(cache_write=9)) for at in (990.0, 1000.0)])
+    assert "01a252d4-6a2⑂ " in plain(snapshot_dashboard(shown, View()))
+    for report in (views.report_turns, views.report_waste):
+        assert "01a252d4-6a2 " in plain(report(shown))
+    assert whole in plain(views.report_session(shown, whole[:9]))
+
+
 def test_the_zoom_pane_reports_a_session_with_nothing_in_the_window(busy):
     frame = plain(snapshot_dashboard(busy, View(zoomed=True, selected="cc|aaa|burn", window=0)))
     assert "no session selected" in frame or "no calls in this window" in frame
@@ -470,6 +481,7 @@ def test_free_projects_rank_by_weight(snapshot, call):
 
 
 def test_free_session_shows_no_dollar_estimate(snapshot, call):
+    assert "0.00" not in plain(snapshot_dashboard(snapshot(calls=free_calls(call)), View()))
     frame = plain(views.report_session(snapshot(calls=free_calls(call)), "heavy"))
     (weighted,) = [line for line in frame.splitlines() if "weighted" in line]
     assert "$" not in weighted

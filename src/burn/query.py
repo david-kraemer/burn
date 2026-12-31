@@ -15,23 +15,31 @@ from __future__ import annotations
 
 import collections
 import dataclasses
-import operator
 from collections.abc import Iterable, Mapping, Sequence
 
 from .analysis import (
     Blame,
+    Cost,
     Reconciliation,
     Waste,
-    call_dollars,
     calls_attribution,
+    calls_cost,
     calls_resumes,
     calls_sessions,
     calls_waste,
-    rates_blended,
+    costs_total,
     snapshot_table,
 )
-from .model import CACHE_TTL, Call, Row, Snapshot, Source, Usage, calls_compactions
-from .text import id_short
+from .model import (
+    CACHE_TTL,
+    Call,
+    CostSource,
+    Row,
+    Snapshot,
+    Source,
+    Usage,
+    calls_compactions,
+)
 
 __all__ = ["Query"]
 
@@ -96,26 +104,21 @@ def query_whole(query: Query, snapshot: Snapshot) -> Snapshot:
 
 
 def query_rows(query: Query, snapshot: Snapshot) -> list[Row]:
-    """The filtered and sorted session table."""
-    return sorted(
-        snapshot_table(_narrowed(query, snapshot), query.needle),
-        key=operator.attrgetter(query.sort),
-        reverse=query.reverse,
-    )
+    """The filtered and sorted session table. Ties go by weight, unknown costs last."""
 
+    def order(row: Row) -> tuple:
+        value = getattr(row, query.sort)
+        known = value is not None
+        return known == query.reverse, value if known else 0, row.weight
 
-def session_matches(session: str, target: str) -> bool:
-    """Whether ``target`` is a prefix of the session's ID, or the full ID.
-
-    Calls keep only a shortened ID, so shorten a longer target the same way.
-    """
-    return session.startswith(id_short(target))
+    table = snapshot_table(_narrowed(query, snapshot), query.needle)
+    return sorted(table, key=order, reverse=query.reverse)
 
 
 def targets_sessions(targets: Iterable[str], calls: Iterable[Call]) -> Mapping[str, list[str]]:
     """The sessions each target matches; an empty list for a target with none."""
     sessions = list(dict.fromkeys(c.session for c in calls))
-    return {target: [s for s in sessions if session_matches(s, target)] for target in targets}
+    return {target: [s for s in sessions if s.startswith(target)] for target in targets}
 
 
 # ----------------------------------------------------------------------- tools
@@ -136,8 +139,8 @@ class Attribution:
         return sum(b.carried for b in self.tools)
 
     @property
-    def cost(self) -> float:
-        return sum(b.cost for b in self.tools)
+    def cost(self) -> Cost:
+        return costs_total((b.cost, b.cost_source) for b in self.tools)
 
 
 def snapshot_attribution(snapshot: Snapshot) -> Attribution:
@@ -158,7 +161,8 @@ class Turn:
     project: str
     calls: int
     weight: float
-    cost: float
+    cost: float | None
+    cost_source: CostSource | None
     prompt: str
 
 
@@ -168,23 +172,14 @@ def calls_turns(calls: Iterable[Call]) -> list[Turn]:
     for call in calls:
         if call.prompt:
             grouped[(call.session, call.prompt)].append(call)
-    turns = [
-        Turn(
-            when=items[0].at,
-            source=items[0].source,
-            session=session,
-            project=items[0].project,
-            calls=len(items),
-            weight=sum(c.weight for c in items),
-            cost=sum(call_dollars(c) for c in items),
-            prompt=prompt,
-        )
-        for (session, prompt), items in grouped.items()
-    ]
+    turns = []
+    for (session, prompt), items in grouped.items():
+        first, weight = items[0], sum(c.weight for c in items)
+        about = first.at, first.source, session, first.project, len(items), weight
+        turns.append(Turn(*about, *calls_cost(items), prompt))
     # "Most expensive" is dollars, not tokens: a heavily-used cheap model
-    # can outweigh a pricier one in tokens while costing less. Models with
-    # no known price tie at $0; rank those by weight.
-    return sorted(turns, key=lambda t: (-t.cost, -t.weight))
+    # can outweigh a pricier one in tokens while costing less.
+    return sorted(turns, key=_dearest_first)
 
 
 # -------------------------------------------------------------------- sessions
@@ -197,7 +192,8 @@ class ModelUse:
     model: str
     calls: int
     weight: float
-    cost: float
+    cost: float | None
+    cost_source: CostSource | None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -208,9 +204,15 @@ class Rollup:
     first: float | None
     last: float | None
     weight: float
-    cost: float
+    cost: float | None
+    cost_source: CostSource | None
     cache: float  # percent of input tokens read from cache
+    input: int
     cache_write: int
+    cache_read: int
+    output: int
+    cache_5m: int
+    cache_1h: int
     think: int
     fanout: bool
     models: tuple[ModelUse, ...]  # heaviest first
@@ -221,6 +223,7 @@ class Detail:
     """One session's usage and the course of its context."""
 
     session: str
+    parent_session_id: str | None
     source: Source
     projects: tuple[str, ...]  # in the order first used
     contexts: tuple[int, ...]  # the main thread's context at each request
@@ -239,11 +242,12 @@ class Detail:
 def calls_rollup(calls: Sequence[Call]) -> Rollup:
     """Sum calls from any number of sessions."""
     total = sum((c.usage for c in calls), Usage())
+    cost, cost_source = calls_cost(calls)
     models: dict[str, list[Call]] = collections.defaultdict(list)
     for call in calls:
         models[call.model].append(call)
     used = [
-        ModelUse(model, len(made), sum(c.weight for c in made), sum(call_dollars(c) for c in made))
+        ModelUse(model, len(made), sum(c.weight for c in made), *calls_cost(made))
         for model, made in models.items()
     ]
     return Rollup(
@@ -251,9 +255,15 @@ def calls_rollup(calls: Sequence[Call]) -> Rollup:
         first=min((c.at for c in calls), default=None),
         last=max((c.at for c in calls), default=None),
         weight=sum(c.weight for c in calls),
-        cost=sum(call_dollars(c) for c in calls),
+        cost=cost,
+        cost_source=cost_source,
         cache=100 * total.cache_read / max(total.prefix, 1),
+        input=total.input,
         cache_write=total.cache_write,
+        cache_read=total.cache_read,
+        output=total.output,
+        cache_5m=sum(c.cache_5m for c in calls),
+        cache_1h=sum(c.cache_1h for c in calls),
         think=sum(c.thinking for c in calls),
         fanout=any(c.fanout for c in calls),
         models=tuple(sorted(used, key=lambda m: -m.weight)),
@@ -266,6 +276,7 @@ def calls_detail(calls: Sequence[Call]) -> Detail:
     own = [c for c in calls if not c.sidechain] or calls
     return Detail(
         session=calls[0].session,
+        parent_session_id=calls[0].parent_session_id,
         source=calls[0].source,
         projects=tuple(dict.fromkeys(c.project for c in calls)),
         contexts=tuple(c.prefix for c in own),
@@ -285,7 +296,8 @@ class ProjectSpend:
     project: str
     calls: int
     weight: float
-    cost: float
+    cost: float | None
+    cost_source: CostSource | None
 
 
 def calls_spend(calls: Iterable[Call]) -> list[ProjectSpend]:
@@ -299,12 +311,11 @@ def calls_spend(calls: Iterable[Call]) -> list[ProjectSpend]:
             project,
             len(items),
             sum(c.weight for c in items),
-            sum(call_dollars(c) for c in items),
+            *calls_cost(items),
         )
         for (source, project), items in grouped.items()
     ]
-    # Models with no known price tie at $0; rank those by weight.
-    return sorted(spent, key=lambda s: (-s.cost, -s.weight))
+    return sorted(spent, key=_dearest_first)
 
 
 # ----------------------------------------------------------------------- waste
@@ -326,13 +337,11 @@ class CacheReport:
     """Cache re-creation in total and by session, heaviest writer first."""
 
     waste: Waste
-    premium_cost: float
     sessions: tuple[Recreation, ...]
 
 
 def calls_recreation(calls: Sequence[Call]) -> CacheReport:
     """Measure cache re-creation against the short cache lifetime."""
-    waste = calls_waste(calls, CACHE_TTL)
     sessions = [
         Recreation(
             session=session,
@@ -344,8 +353,7 @@ def calls_recreation(calls: Sequence[Call]) -> CacheReport:
         for session, items in calls_sessions(calls).items()
     ]
     return CacheReport(
-        waste=waste,
-        premium_cost=waste.premium * rates_blended(),
+        waste=calls_waste(calls, CACHE_TTL),
         sessions=tuple(
             sorted((s for s in sessions if s.cache_write), key=lambda s: -s.cache_write)
         ),
@@ -387,7 +395,12 @@ def _narrowed(query: Query, snapshot: Snapshot) -> Snapshot:
 def _selected(query: Query, call: Call) -> bool:
     if query.project is not None and call.project != query.project:
         return False
-    return not query.sessions or any(session_matches(call.session, t) for t in query.sessions)
+    return not query.sessions or call.session.startswith(query.sessions)
+
+
+def _dearest_first(entry: Turn | ProjectSpend) -> tuple:
+    """The sort key for rankings by dollars: unknown costs last, ties by weight."""
+    return entry.cost is None, -(entry.cost or 0.0), -entry.weight
 
 
 def _with_calls(snapshot: Snapshot, calls: Iterable[Call]) -> Snapshot:

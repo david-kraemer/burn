@@ -66,6 +66,14 @@ def test_the_loop_samples_then_quits_on_q(scripted):
     assert scripted(["q"]) == [300]
 
 
+def test_a_cached_screen_asks_nobody(monkeypatch):
+    monkeypatch.setattr("burn.quota.QuotaService.poll", lambda self: pytest.fail("asked"))
+    monkeypatch.setattr(app, "_keyboard", lambda: Keys(["q"]))
+    monkeypatch.setattr(MemoryStore, "sync", lambda self, window: StoredData(at=1000.0))
+    console = Console(width=100, height=30, force_terminal=False, no_color=True)
+    console_monitor(View(), console=console, cached=True)
+
+
 def test_widening_the_window_forces_a_fresh_sample(scripted):
     # A wider window needs files the last sample never opened, so + must not
     # wait out the refresh interval before reading them.

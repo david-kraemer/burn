@@ -4,7 +4,7 @@ import dataclasses
 
 import pytest
 
-from burn import CostSource, ModelSpec, burn_model_spec
+from burn import ModelSpec, burn_model_spec
 from burn.catalog import _CLAUDE_SPECS, _GEMINI_SPECS, _GPT_SPECS, _SPECS, catalog_cost
 from burn.model import Usage
 
@@ -132,7 +132,3 @@ def test_openai_and_gemini_add_no_charge_for_a_write_they_do_not_surcharge(call)
     for model in ("gpt-5.4", "gemini-2.5-pro"):
         written = catalog_cost(call(model=model, usage=Usage(cache_write=1000)))
         assert written == catalog_cost(call(model=model, usage=Usage(input=1000)))
-
-
-def test_cost_source_values_are_plain_words():
-    assert [str(source) for source in CostSource] == ["reconciled", "estimated"]

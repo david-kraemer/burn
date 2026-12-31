@@ -69,7 +69,8 @@ def test_claude_call_carries_usage_project_and_session():
     (_, call), = fragment.calls
     assert call.usage.input == 10
     assert call.usage.cache_read == 30
-    assert call.session == "session-one-"
+    assert call.session == "session-one-two-three"
+    assert call.parent_session_id is None
     assert call.project == "burn"
 
 
@@ -154,6 +155,22 @@ def test_codex_call_inherits_model_and_project_from_earlier_headers():
     assert (call.model, call.project, call.source) == ("gpt-5.6-luna", "spade", Source.CODEX)
     # Codex reports cached tokens inside the input count. Burn splits them out.
     assert (call.usage.input, call.usage.cache_read) == (10, 90)
+
+
+CHILD, PARENT = "01a252d4-6a29-70d2-9e78-bad17fc6baf1", "01a252b8-0d03-7a40-afd5-ad48a5222025"
+
+
+@pytest.mark.parametrize(("thread", "parent"), [(CHILD, PARENT), (PARENT, None)])
+def test_a_codex_session_knows_its_parent_but_not_its_grandparent(thread, parent):
+    """A forked rollout opens with its own record, then repeats its parent's."""
+    meta = [
+        codex("session_meta", {"id": CHILD, "session_id": PARENT, "parent_thread_id": PARENT}),
+        codex("session_meta", {"id": PARENT, "session_id": PARENT, "parent_thread_id": None}),
+    ]
+    usage = {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}
+    made = [*meta, token_count("2026-11-03T20:51:49Z", usage, usage)]
+    ((_, call),) = parsed(CODEX, made, seeded(CODEX, f"rollout-2026-12-07T18-26-22-{thread}")).calls
+    assert (call.session, call.parent_session_id) == (thread, parent)
 
 
 def test_codex_windows_are_named_by_their_length_not_by_key():
@@ -300,6 +317,25 @@ def test_antigravity_input_without_a_wrapper_drops_its_metadata():
     asked = ag_step(0, "USER_INPUT", content="plain ask\n<ADDITIONAL_METADATA>x")
     ((_, call),) = parsed(ANTIGRAVITY, [asked, ag_plan(1)]).calls
     assert call.prompt == "plain ask"
+
+
+def ag_message(index, sender):
+    return ag_step(index, "SYSTEM_MESSAGE", content=(
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n"
+        f"[Message] timestamp=2026-12-23T21:35:35Z sender={sender} "
+        "priority=MESSAGE_PRIORITY_HIGH content=You are the reviewer"))
+
+
+@pytest.mark.parametrize(("opening", "parent"), [
+    (ag_message(0, PARENT), PARENT),
+    (ag_user(0, f"[Message] timestamp=x sender={PARENT} hello"), None),
+    (ag_message(3, PARENT), None),  # A subagent reporting back to its parent.
+])
+def test_an_antigravity_subagent_opens_with_its_parents_message(opening, parent):
+    carry = seeded(ANTIGRAVITY, "conv")
+    parsed(ANTIGRAVITY, [opening], carry)
+    ((_, call),) = parsed(ANTIGRAVITY, [ag_plan(4)], carry).calls
+    assert call.parent_session_id == parent
 
 
 def test_antigravity_tokens_map_to_uncached_input_and_cache_reads():

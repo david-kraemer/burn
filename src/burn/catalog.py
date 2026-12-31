@@ -19,21 +19,13 @@ catalog holds the short-prompt price, so it underestimates those requests.
 from __future__ import annotations
 
 import dataclasses
-import enum
 import fnmatch
 import functools
 import re
 
 from .model import Call
 
-__all__ = ["CostSource", "ModelSpec", "burn_model_spec"]
-
-
-class CostSource(enum.StrEnum):
-    """Where a dollar figure came from."""
-
-    RECONCILED = "reconciled"  # Solved from the cost-state records Claude Code bills by.
-    ESTIMATED = "estimated"  # Tokens at the provider's list price.
+__all__ = ["ModelSpec", "burn_model_spec"]
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

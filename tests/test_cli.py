@@ -73,7 +73,7 @@ def test_the_source_flag_narrows_the_one_shot_views(busy):
 def test_once_prints_a_frame_and_returns(monkeypatch, capsys):
     from burn import cli
 
-    monkeypatch.setattr(cli, "snapshot_read", lambda window, remote=False: Snapshot(at=1000.0))
+    monkeypatch.setattr(cli, "snapshot_read", lambda window, **how: Snapshot(at=1000.0))
     main(["--once"])
     assert "burn" in capsys.readouterr().out
 
@@ -84,12 +84,31 @@ def test_only_live_view_requests_quota(monkeypatch):
     asked = []
     monkeypatch.setattr(
         cli, "snapshot_read",
-        lambda window, *, remote: asked.append((window, remote)) or Snapshot(at=1000.0),
+        lambda window, **how: asked.append((window, how)) or Snapshot(at=1000.0),
     )
+    default = {"remote": True, "cached": False, "settle": None}
     main(["--once"])
     main(["--once", "--no-remote"])
-    main(["waste", "--window", "60"])
-    assert asked == [(300, True), (300, False), (60, False)]
+    main(["--once", "--cached"])
+    main(["--once", "--settle", "0"])
+    main(["waste", "--window", "60", "--cached"])
+    assert asked == [
+        (300, default), (300, {**default, "remote": False}), (300, {**default, "cached": True}),
+        (300, {**default, "settle": 0.0}), (60, {}),
+    ]
+
+
+@pytest.mark.parametrize("argv", [["--cached"], ["--settle", "0.5"], ["--cached", "--follow"]])
+def test_quota_flags_reach_the_json_document(argv, monkeypatch, capsys):
+    from burn import cli
+
+    given = []
+    monkeypatch.setattr(cli, "burn_latest", lambda *a, **how: given.append(how) or {})
+    monkeypatch.setattr(cli, "burn_documents", lambda *a, **how: given.append(how) or [{}])
+    main(["--json", *argv])
+    (how,) = given
+    settle = None if "--cached" in argv else 0.5
+    assert (how["remote"], how["cached"], how["settle"]) == (True, "--cached" in argv, settle)
 
 
 def test_verify_reads_only_the_closed_sessions(monkeypatch, capsys):
@@ -123,7 +142,7 @@ def sampled(monkeypatch, busy):
     from burn import api, cli
 
     for module in (api, cli):
-        monkeypatch.setattr(module, "snapshot_read", lambda window, remote=False: busy)
+        monkeypatch.setattr(module, "snapshot_read", lambda window, **how: busy)
 
 
 def document(capsys, *argv):
@@ -140,7 +159,7 @@ def document(capsys, *argv):
 ])
 def test_every_view_prints_json(argv, key, sampled, capsys):
     doc = document(capsys, *argv)
-    assert doc["schema"] == 2 and doc["at"] and isinstance(doc[key], list)
+    assert doc["schema"] == 3 and doc["at"] and isinstance(doc[key], list)
     assert argv == ["verify"] or doc["window_minutes"] == 300
 
 
@@ -173,6 +192,13 @@ def test_json_reports_apply_the_filters(sampled, capsys):
     (["tools", "aaa", "bbb"], "session IDs apply to 'session'"),
     (["verify", "--project", "burn"], "--project does not apply"),
     (["--project", "burn"], "--project does not apply"),
+    (["--cached", "--no-remote"], "--no-remote leaves out"),
+    (["--json", "--cached", "--settle", "1"], "none would be made"),
+    (["--json", "--no-remote", "--settle", "1"], "none would be made"),
+    (["tools", "--settle", "1"], "--settle does not apply to 'tools'"),
+    (["--settle", "1"], "--settle needs --json, --once or --plain"),
+    (["--json", "--settle", "-1"], "must not be negative"),
+    (["--json", "--settle", "nan"], "must not be negative"),
 ])
 def test_arguments_that_conflict_are_explained(argv, reason, sampled, capsys):
     with pytest.raises(SystemExit) as stopped:
@@ -264,7 +290,7 @@ def test_follow_exits_quietly_on_interrupt(tmp_path):
 def test_piped_views_print_plain_ascii(name, monkeypatch, capsys, busy):
     from burn import cli
 
-    monkeypatch.setattr(cli, "snapshot_read", lambda window, remote=False: busy)
+    monkeypatch.setattr(cli, "snapshot_read", lambda window, **how: busy)
     main([name, "aaa"] if name == "session" else [name])
     out = capsys.readouterr().out
     assert out.strip() and out.isascii() and "\x1b" not in out
@@ -285,19 +311,20 @@ def test_a_terminal_gets_the_live_screen(monkeypatch):
 
     opened = []
 
-    def screen(view, remote=True):
-        opened.append((view.window, view.sort, view.limit, remote))
+    def screen(view, remote=True, *, cached=False):
+        opened.append((view.window, view.sort, view.limit, remote, cached))
 
     monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(tui, "console_monitor", screen)
     main(["--no-remote", "--window", "60", "--sort", "ctx", "--limit", "4e7"])
-    assert opened == [(60, "ctx", 4e7, False)]
+    main(["--cached"])
+    assert opened == [(60, "ctx", 4e7, False, False), (300, "weight", 0.0, True, True)]
 
 
 def test_a_piped_live_view_prints_one_frame_instead_of_taking_the_screen(monkeypatch, capsys):
     from burn import cli, tui
 
-    monkeypatch.setattr(cli, "snapshot_read", lambda window, remote=False: Snapshot(at=1000.0))
+    monkeypatch.setattr(cli, "snapshot_read", lambda window, **how: Snapshot(at=1000.0))
     monkeypatch.setattr(tui, "console_monitor", lambda *a, **k: pytest.fail("took the screen"))
     main(["--no-remote"])
     assert capsys.readouterr().out.startswith("burn ")

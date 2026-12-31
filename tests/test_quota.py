@@ -92,6 +92,29 @@ def test_without_remote_nobody_is_asked():
     assert account.asked == 0
 
 
+def test_cached_readings_take_no_request_no_lock_and_no_wait(clock, monkeypatch):
+    account = Account(4.0)
+    assert QuotaService([account]).cached() == {}
+    assert shown(QuotaService([account])) == 4.0
+
+    def refuse(*args, **kwargs):
+        pytest.fail("cached() only reads the saved record")
+
+    monkeypatch.setattr(threading, "Thread", refuse)
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+    monkeypatch.setattr("fcntl.flock", refuse)
+    later = QuotaService([account])
+    assert later.cached()[Source.CLAUDE].windows[0].used_percent == 4.0
+    clock(quota.QUOTA_STALE)  # Long overdue, and still nobody is asked.
+    assert later.cached()[Source.CLAUDE].pending
+    assert QuotaService([account], remote=False).cached() == {}
+    assert account.asked == 1
+
+
+def test_a_wait_without_end_ends_with_the_request():
+    assert shown(QuotaService([Account(1.0)]), settle=float("inf")) == 1.0
+
+
 # --------------------------------------------------------------------- record
 
 

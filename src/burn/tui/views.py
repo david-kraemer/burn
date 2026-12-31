@@ -18,10 +18,9 @@ from ..query import (
     calls_spend,
     calls_turns,
     reconciliations_audit,
-    session_matches,
     snapshot_attribution,
 )
-from ..text import seconds_span
+from ..text import id_short, seconds_span
 from .format import (
     epoch_stamp,
     model_label,
@@ -91,7 +90,7 @@ def report_turns(snapshot: Snapshot, top: int = 15) -> RenderableType:
     for turn in ranked[:top]:
         table.add_row(
             epoch_stamp(turn.when),
-            turn.session,
+            id_short(turn.session),
             str(turn.calls),
             Text(number_quantity(turn.weight), style="bold"),
             f"${turn.cost:.2f}" if turn.cost else "·",
@@ -104,7 +103,7 @@ def report_session(snapshot: Snapshot, target: str | None) -> RenderableType:
     """Show context, cache use, and tools for one session."""
     if not target:
         return Text("Usage: burn session <session-id-prefix>", style="dim")
-    items = [c for c in snapshot.calls if session_matches(c.session, target)]
+    items = [c for c in snapshot.calls if c.session.startswith(target)]
     if not items:
         return Text(f"No calls for session {target!r} in this window.", style="dim")
 
@@ -199,6 +198,7 @@ def report_waste(snapshot: Snapshot) -> RenderableType:
     if not summary.total:
         return Text("No cache re-creation in this window.", style="dim")
 
+    premium = "" if summary.premium_cost is None else f", ~${summary.premium_cost:.2f}"
     facts = widget_grid(
         [
             (
@@ -211,7 +211,7 @@ def report_waste(snapshot: Snapshot) -> RenderableType:
             ),
             (
                 "idle premium",
-                f"{number_quantity(summary.premium)} weighted tokens, ~${report.premium_cost:.2f}",
+                f"{number_quantity(summary.premium)} weighted tokens{premium}",
             ),
             (
                 "",
@@ -229,7 +229,7 @@ def report_waste(snapshot: Snapshot) -> RenderableType:
     )
     for entry in report.sessions[:10]:
         tiers.add_row(
-            entry.session,
+            id_short(entry.session),
             number_quantity(entry.cache_5m),
             number_quantity(entry.cache_1h),
             str(entry.resumes),
@@ -268,7 +268,7 @@ def report_audit(threshold: float = 15.0) -> RenderableType:
             else "burn overcounts vs. billed"
         )
         table.add_row(
-            entry.session,
+            id_short(entry.session),
             number_quantity(entry.observed),
             number_quantity(entry.billed),
             Text(f"{entry.unseen:.0f}%", style=percent_tint(abs(entry.unseen))),

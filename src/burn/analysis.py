@@ -13,13 +13,14 @@ import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 
 from .agents.claude import CLAUDE_ROOT, claude_usage, transcript_records
-from .catalog import CostSource, burn_model_spec, catalog_cost
+from .catalog import burn_model_spec, catalog_cost
 from .model import (
     BLOCK,
     CACHE_READ_WEIGHT,
     CACHE_WRITE_WEIGHT,
     FANOUT_TOOLS,
     Call,
+    CostSource,
     Row,
     Snapshot,
     Source,
@@ -28,7 +29,6 @@ from .model import (
     calls_threads,
     usage_weight,
 )
-from .text import id_short
 
 __all__ = ["Reconciliation"]
 
@@ -42,6 +42,9 @@ _SOLVING = threading.Lock()
 # The newest solved rates and their epoch. Replaced whole, only by rates_warm(),
 # so a reader without the lock never sees one half of a change.
 _solved: tuple[int, Mapping[str, tuple[float, int]]] | None = None
+
+# Dollars and where they came from, or two Nones if there is no price.
+type Cost = tuple[float | None, CostSource | None]
 
 # A recreated cache token costs 1.25 units. A cache read costs 0.1.
 IDLE_PREMIUM = CACHE_WRITE_WEIGHT - CACHE_READ_WEIGHT
@@ -69,21 +72,29 @@ def snapshot_table(snapshot: Snapshot, needle: str = "") -> list[Row]:
     rows = []
     for (source, session, project), items in groups.items():
         total = sum((c.usage for c in items), Usage())
-        weight = sum(c.weight for c in items)
+        cost, cost_source = calls_cost(items)
         # A subagent's last request says nothing about the session's own context.
         main = [c for c in items if not c.sidechain] or items
         rows.append(
             Row(
                 source=source,
                 session=session,
+                parent_session_id=items[0].parent_session_id,
                 project=project,
                 model=main[-1].model,
                 ctx=main[-1].prefix,
                 cache=100 * total.cache_read / max(total.prefix, 1),
+                input=total.input,
+                cache_write=total.cache_write,
+                cache_read=total.cache_read,
+                output=total.output,
+                cache_5m=sum(c.cache_5m for c in items),
+                cache_1h=sum(c.cache_1h for c in items),
                 think=sum(c.thinking for c in items),
-                weight=weight,
+                weight=sum(c.weight for c in items),
                 rate=sum(c.weight for c in items if c.at >= snapshot.at - 300) / 5,
-                cost=sum(call_dollars(c) for c in items),
+                cost=cost,
+                cost_source=cost_source,
                 calls=len(items),
                 first=items[0].at,
                 last=items[-1].at,
@@ -124,7 +135,8 @@ class Blame:
     added: float
     calls: int
     carried: float
-    cost: float
+    cost: float | None
+    cost_source: CostSource | None
 
 
 PROMPT = "(prompt / system)"
@@ -150,20 +162,23 @@ class Growth:
 def calls_attribution(calls: Iterable[Call], tooling: Iterable[Tooling]) -> list[Blame]:
     """Assign context growth (calls minus output) and its later read cost to intervening tools."""
     events = _sessions_of(tooling)
-    totals: dict[str, list[float]] = collections.defaultdict(lambda: [0.0, 0.0, 0.0, 0.0])
+    charged: dict[str, list[tuple[float, Growth]]] = collections.defaultdict(list)
 
     for session, items in calls_sessions(calls).items():
         steps = list(_growths(items))
         for step, between in zip(steps, _assign(steps, events.get(session, [])), strict=True):
-            cost = _carry_cost(step)
             for name, portion in _shares(between, step.growth):
-                row = totals[name]
-                row[0] += portion
-                row[1] += 1
-                row[2] += portion * step.carry
-                row[3] += portion * cost
+                charged[name].append((portion, step))
 
-    blamed = [Blame(name, a, int(n), c, d) for name, (a, n, c, d) in totals.items()]
+    blamed = []
+    for name, parts in charged.items():
+        cost, cost_source = costs_total(
+            _cache_cost(step.source, step.model, portion, portion * step.rereads)
+            for portion, step in parts
+        )
+        added = sum(portion for portion, _ in parts)
+        carried = sum(portion * step.carry for portion, step in parts)
+        blamed.append(Blame(name, added, len(parts), carried, cost, cost_source))
     return sorted(blamed, key=lambda b: -b.carried)
 
 
@@ -177,6 +192,8 @@ class Waste:
     idle_tokens: int
     idle_events: int
     churn_tokens: int
+    premium_cost: float | None  # Dollars idling added: each token written again, not read.
+    cost_source: CostSource | None
 
     @property
     def total(self) -> int:
@@ -189,17 +206,20 @@ class Waste:
 
 def calls_waste(calls: Iterable[Call], ttl: float) -> Waste:
     """Measure cache creation after gaps longer than the cache lifetime."""
-    idle_tokens = idle_events = churn = 0
+    idle: list[Call] = []
+    churn = 0
     for items in calls_sessions(calls).values():
         for previous, call in itertools.pairwise(items):
             if not call.usage.cache_write:
                 continue
             if call.at - previous.at > ttl:
-                idle_tokens += call.usage.cache_write
-                idle_events += 1
+                idle.append(call)
             else:
                 churn += call.usage.cache_write
-    return Waste(idle_tokens, idle_events, churn)
+    cost, cost_source = costs_total(
+        _cache_cost(c.source, c.model, c.usage.cache_write, -c.usage.cache_write) for c in idle
+    )
+    return Waste(sum(c.usage.cache_write for c in idle), len(idle), churn, cost, cost_source)
 
 
 def calls_resumes(calls: Sequence[Call], ttl: float) -> int:
@@ -262,7 +282,7 @@ def rates_solved() -> Mapping[str, tuple[float, int]]:
     return rates_warm() if held is None else held[1]
 
 
-def call_cost(call: Call) -> tuple[float | None, CostSource | None]:
+def call_cost(call: Call) -> Cost:
     """A request's dollars and where the figure came from, or two Nones if it has no price.
 
     Solved rates are what Claude Code billed, so they price only its own calls:
@@ -275,18 +295,25 @@ def call_cost(call: Call) -> tuple[float | None, CostSource | None]:
     return None, None
 
 
-def call_dollars(call: Call) -> float:
-    """A request's dollars, or zero if it has no price."""
-    return call_cost(call)[0] or 0.0
+def calls_cost(calls: Iterable[Call]) -> Cost:
+    """The dollars of some requests together, as :func:`costs_total` sums them."""
+    return costs_total(map(call_cost, calls))
 
 
-def rates_blended() -> float:
-    """One rate spanning models, weighted by sample count, not a flat per-model average."""
-    solved = list(rates_solved().values())
-    samples = sum(n for _, n in solved)
-    if not samples:
-        return 0.0
-    return sum(rate * n for rate, n in solved) / samples / 1e6
+def costs_total(costs: Iterable[Cost]) -> Cost:
+    """The sum of the known costs, or two Nones if there are costs and none is known.
+
+    The sum is reconciled only if every cost is. One that leaves out an unknown
+    cost is too low, so it is an estimate. No costs at all come to zero.
+    """
+    costs = list(costs)
+    known = [dollars for dollars, _ in costs if dollars is not None]
+    if not costs:
+        return 0.0, None
+    if not known:
+        return None, None
+    exact = all(source is CostSource.RECONCILED for _, source in costs)
+    return sum(known), CostSource.RECONCILED if exact else CostSource.ESTIMATED
 
 
 # ------------------------------------------------------------------------ audit
@@ -313,7 +340,7 @@ def transcripts_audit() -> list[Reconciliation]:
     for path in sorted(CLAUDE_ROOT.glob("*/*.jsonl")):
         observed, billed, fanout = _reconcile(path)
         if billed > 0:
-            found.append(Reconciliation(id_short(path.stem), observed, billed, fanout))
+            found.append(Reconciliation(path.stem, observed, billed, fanout))
     return found
 
 
@@ -401,18 +428,19 @@ def _reconciled_rate(source: Source, model: str) -> float | None:
     return solved[model][0]
 
 
-def _carry_cost(step: Growth) -> float:
-    """Dollars spent on each token of growth, or zero if the model has no price.
+def _cache_cost(source: Source, model: str, written: float, read: float) -> Cost:
+    """The cost of tokens written to the five-minute cache, and of tokens read from it.
 
-    At list price, use the model's own cache multiples. ``carry`` weighs a read
+    At list price, use the model's own cache multiples. A weight counts a read
     at 0.1 of the input price, twice what many current models charge.
     """
-    if (rate := _reconciled_rate(step.source, step.model)) is not None:
-        return step.carry * rate / 1e6
-    if (spec := burn_model_spec(step.model)) is None:
-        return 0.0
-    multiple = spec.cache_write_5m_mult + spec.cache_read_mult * step.rereads
-    return multiple * spec.input_per_mtok / 1e6
+    if (rate := _reconciled_rate(source, model)) is not None:
+        weight = CACHE_WRITE_WEIGHT * written + CACHE_READ_WEIGHT * read
+        return weight * rate / 1e6, CostSource.RECONCILED
+    if (spec := burn_model_spec(model)) is None:
+        return None, None
+    units = spec.cache_write_5m_mult * written + spec.cache_read_mult * read
+    return units * spec.input_per_mtok / 1e6, CostSource.ESTIMATED
 
 
 def _cached_rates() -> Mapping[str, tuple[float, int]] | None:

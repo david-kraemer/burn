@@ -26,7 +26,7 @@ from collections.abc import Iterable, Iterator
 import certifi
 
 from ..model import FANOUT_TOOLS, Call, Quota, Reading, Source, Spend, Tooling, Usage
-from ..text import id_short, iso_epoch
+from ..text import iso_epoch
 from .base import (
     AgentStyle,
     Fragment,
@@ -95,7 +95,7 @@ class ClaudeHarness:
                 call = Call(
                     at=at,
                     source=Source.CLAUDE,
-                    session=id_short(record.get("sessionId") or "?"),
+                    session=record.get("sessionId") or "?",
                     project=pathlib.Path(record.get("cwd") or "?").name,
                     model=model,
                     usage=claude_usage(usage),
@@ -188,7 +188,7 @@ def _results(record: dict, message: dict, carry: Carry) -> Iterator[Tooling]:
             if name:
                 yield Tooling(
                     at=iso_epoch(record.get("timestamp")) or 0.0,
-                    session=id_short(record.get("sessionId") or "?"),
+                    session=record.get("sessionId") or "?",
                     name=name,
                     size=len(json.dumps(block.get("content") or "")),
                 )
