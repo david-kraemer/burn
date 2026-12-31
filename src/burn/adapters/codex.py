@@ -83,8 +83,10 @@ def _parsed(records: Iterable[dict], carry: Carry) -> Fragment:
                     carry.prompt = payload.get("message") or carry.prompt
                 elif payload.get("type") == "token_count":
                     stamp = record.get("timestamp") or ""
-                    if (reported := payload.get("rate_limits")) and at > limits_at:
-                        limits, limits_at = _limits(reported), at
+                    # An event may name no window. It says nothing new, so it
+                    # must not replace one that does.
+                    if at > limits_at and (found := _limits(payload.get("rate_limits") or {})):
+                        limits, limits_at = found, at
                     if entry := _call(payload, at, stamp, carry):
                         calls.append(entry)
     return Fragment(calls=tuple(calls), tools=tuple(tools), limits=limits, limits_at=limits_at)

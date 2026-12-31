@@ -44,10 +44,6 @@ SCOPES = {"Gemini Models": "Gemini", "Claude and GPT models": "Claude/GPT"}
 AG_PRIMARY = "Gemini"
 
 
-def _queue() -> collections.deque[str]:
-    return collections.deque(maxlen=MAX_PENDING)
-
-
 @dataclasses.dataclass(slots=True)
 class Carry:
     """What one transcript's next step may refer back to."""
@@ -56,7 +52,9 @@ class Carry:
     prompt: str = ""
     # Tool names awaiting results. Results carry no call id; they follow their
     # request in order, one per call.
-    queue: collections.deque[str] = dataclasses.field(default_factory=_queue)
+    queue: collections.deque[str] = dataclasses.field(
+        default_factory=lambda: collections.deque(maxlen=MAX_PENDING)
+    )
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

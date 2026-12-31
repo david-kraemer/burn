@@ -154,23 +154,25 @@ def reading_polled(
 
     ``reported`` makes one request. ``taken`` converts its payload to a
     reading. The cache at ``cache`` carries the interval, the claim and the
-    backoff across processes. A request that fails once ``stop`` is set was cut
-    short by burn itself, so it delays nobody.
+    backoff across processes. Once ``stop`` is set, claim and request nothing:
+    the process may exit before it can release the claim. A request that fails
+    after that was cut short by burn itself, so it delays nobody.
     """
+    stop = stop or Stop()
     stored, blocked, _ = _cached(cache)
     now = time.time()
     # Draw current data and blocked data as they stand. TTL is shorter than
     # STALE. Current data is never marked pending.
-    if not _due(stored, blocked, now) or not _leased(cache, timeout):
+    if stop.is_set() or not _due(stored, blocked, now) or not _leased(cache, timeout):
         return _usable(stored)
     try:
         # Another process can save between the check and the claim. Read the
         # record again under the claim, so its backoff is the shared one.
         stored, blocked, backoff = _cached(cache)
-        if not _due(stored, blocked, now):
+        if stop.is_set() or not _due(stored, blocked, now):
             return _usable(stored)
         answer = reported()
-        if answer.payload is None and stop is not None and stop.is_set():
+        if answer.payload is None and stop.is_set():
             return _usable(stored)
         # Save before the claim drops, so the next claimant reads this answer.
         return _recorded(cache, answer, taken, stored, backoff, now)

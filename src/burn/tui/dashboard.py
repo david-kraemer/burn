@@ -223,7 +223,7 @@ def _local_meter(source: Source, snapshot: Snapshot, view: View) -> Text:
     elapsed = snapshot.at - start
     left = max(BLOCK - elapsed, 0.0)
     if view.limit:
-        fraction, style = spent / view.limit, "cyan"
+        fraction, style = spent / view.limit, STYLES[source].color
         tail = f"{number_quantity(spent)}/{number_quantity(view.limit)}"
     else:
         # No allowance: show elapsed time. Dim the meter to mark it as an estimate.

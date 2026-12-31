@@ -1111,11 +1111,41 @@ def test_a_stop_between_the_answers_does_not_save_the_credits_as_unknown(agy, mo
     assert not antigravity.AG_CACHE.exists()
 
 
-def test_nothing_starts_once_stopped(agy, monkeypatch):
-    stop = Stop()
+ACCOUNTS = [(claude, ClaudeQuota(), "CACHE"), (antigravity, AntigravityQuota(), "AG_CACHE")]
+
+
+@pytest.mark.parametrize(("module", "account", "cache"), ACCOUNTS, ids=["claude", "antigravity"])
+def test_nothing_starts_once_stopped(module, account, cache, agy, monkeypatch):
+    """Not even a claim: the process may exit before it can release one."""
+    stop, started = Stop(), []
     stop.set()
-    monkeypatch.setattr("burn.background.subprocess.Popen", lambda *a, **k: pytest.fail("started"))
-    assert AntigravityQuota().poll(stop) is None
+    monkeypatch.setattr(quota, "_leased", lambda *args: started.append("claim") or True)
+    monkeypatch.setattr(
+        module, "_reported", lambda *args: started.append("request") or quota.Response()
+    )
+    assert account.poll(stop) is None
+    assert started == []
+    assert not getattr(module, cache).with_suffix(".lease").exists()
+
+
+@pytest.mark.parametrize(("module", "account", "cache"), ACCOUNTS, ids=["claude", "antigravity"])
+def test_a_stop_during_the_claim_releases_it_without_a_request(
+    module, account, cache, agy, monkeypatch
+):
+    stop, claimed, requests = Stop(), [], []
+    claim = quota._leased
+
+    def stopped(*args):
+        claimed.append(claim(*args))
+        stop.set()
+        return claimed[-1]
+
+    monkeypatch.setattr(quota, "_leased", stopped)
+    monkeypatch.setattr(module, "_reported", lambda *args: requests.append(1) or quota.Response())
+    assert account.poll(stop) is None
+    assert claimed == [True] and requests == []
+    assert not getattr(module, cache).with_suffix(".lease").exists()
+    assert not getattr(module, cache).exists(), "no backoff was saved"
 
 
 QUITTER = """

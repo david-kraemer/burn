@@ -179,6 +179,18 @@ def test_codex_windows_come_back_shortest_window_first():
     ]
 
 
+def test_codex_limits_without_windows_do_not_replace_earlier_ones():
+    def limits(primary, at):
+        return codex("event_msg", {"type": "token_count", "rate_limits": {
+            "primary": primary, "secondary": None}}, at=at)
+
+    first, later = "2026-08-01T10:00:00Z", "2026-08-01T10:05:00Z"
+    known = limits({"used_percent": 12.0, "window_minutes": 300}, first)
+    fragment = _read_codex([known, limits(None, later)], CodexCarry())
+    assert [w.used_percent for w in fragment.limits] == [12.0]
+    assert fragment == _read_codex([known], CodexCarry()), "and they keep their own time"
+
+
 def test_codex_pairs_tool_calls_with_their_output():
     carry = CodexCarry(session="s")
     fragment = _read_codex(
@@ -344,5 +356,3 @@ def test_antigravity_fanout_tools_mark_the_call(name):
     fragment = _read_antigravity([ag_plan(1, "read_file", name)], AntigravityCarry(session="c"))
     ((tag, call),) = fragment.calls
     assert tag == "ag|c|1" and call.fanout
-
-
