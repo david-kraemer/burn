@@ -22,20 +22,23 @@ from collections.abc import AsyncIterator
 from rich.console import Console
 from rich.live import Live
 
-from .analysis import rates_ready
+from ..analysis import rates_ready
+from ..ingest import Tailer
+from ..model import Snapshot
 from .dashboard import snapshot_dashboard
-from .ingest import Tailer
 from .keys import key_apply
-from .model import Snapshot
 from .state import View, view_rows
 
-__all__ = []
+__all__ = ["console_monitor"]
 
 CSI = "\x1b["
 
 
-async def console_monitor(console: Console, view: View, remote: bool = True) -> None:
+async def console_monitor(
+    view: View, remote: bool = True, console: Console | None = None
+) -> None:
     """Redraw on a timer or after a keypress."""
+    console = Console() if console is None else console
     tailer = Tailer(remote=remote)
     async with _keyboard() as pressed:
         # Sample before the alternate screen so the first frame isn't empty.

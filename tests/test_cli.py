@@ -3,9 +3,11 @@
 import pytest
 from rich.console import Console
 
-from burn.cli import VIEWS, _parser, _render, main
+from burn.cli import VIEWS, _parser, _query, main
 from burn.model import Quota, Reading, Snapshot, Source, Usage
-from burn.state import View
+from burn.query import Query
+from burn.tui.render import _drawn
+from burn.tui.state import View
 
 
 def plain(renderable):
@@ -13,6 +15,13 @@ def plain(renderable):
     with console.capture() as captured:
         console.print(renderable)
     return captured.get()
+
+
+def drawn(snapshot, *argv):
+    """The text the arguments draw from a snapshot."""
+    args = _parser().parse_args(argv)
+    view = View(source=args.source)
+    return plain(_drawn(args.view, snapshot, _query(args), view, args.target, 40))
 
 
 @pytest.fixture
@@ -44,23 +53,21 @@ def test_an_unknown_view_is_rejected():
 
 
 @pytest.mark.parametrize("name", [v for v in VIEWS if v != "verify"])
-def test_every_view_dispatches_and_renders(name, busy, monkeypatch):
-    args = _parser().parse_args([name, "aaa"] if name == "session" else [name])
-    assert plain(_render(args, View(), busy, 40)) is not None
+def test_every_view_dispatches_and_renders(name, busy):
+    assert drawn(busy, name, *(["aaa"] if name == "session" else [])).strip()
 
 
 def test_verify_reads_the_transcript_tree_not_the_snapshot(monkeypatch):
-    from burn import analysis, views
+    from burn import analysis
+    from burn.tui import views
 
     monkeypatch.setattr(analysis, "transcripts_audit", lambda: [])
     monkeypatch.setattr(views, "transcripts_audit", lambda: [])
-    args = _parser().parse_args(["verify"])
-    assert "No closed sessions" in plain(_render(args, View(), Snapshot(), 40))
+    assert "No closed sessions" in drawn(Snapshot(), "verify")
 
 
 def test_the_source_flag_narrows_the_one_shot_views(busy):
-    args = _parser().parse_args(["turns", "--source", "cx"])
-    assert "aaa" not in plain(_render(args, View(source="cx"), busy, 40))
+    assert "aaa" not in drawn(busy, "turns", "--source", "cx")
 
 
 def test_once_prints_a_frame_and_returns(monkeypatch, capsys):
@@ -93,7 +100,7 @@ def test_only_live_view_requests_quota(monkeypatch):
 def test_json_document_lists_one_row_per_session(busy):
     from burn.api import burn_document
 
-    doc = burn_document(busy, View(window=60))
+    doc = burn_document(busy, Query(window=60))
     assert {row["session"] for row in doc["sessions"]} == {"aaa", "bbb"}
     assert list(doc["quotas"]) == ["cx"]
 
@@ -214,7 +221,7 @@ def test_follow_prints_one_compact_document_per_line(monkeypatch, capsys, busy):
 
     async def documents(window, **kwargs):
         for _ in range(3):
-            yield burn_document(busy, View(window=window))
+            yield burn_document(busy, Query(window=window))
 
     monkeypatch.setattr(cli, "burn_documents", documents)
     main(["--json", "--follow", "--no-remote"])
@@ -274,18 +281,33 @@ def test_piped_views_print_plain_ascii(name, monkeypatch, capsys, busy):
 def test_plain_rendering_maps_glyphs_one_for_one():
     from rich.text import Text
 
-    from burn.cli import _plain as flat
+    from burn.tui.render import _plain as flat
 
     assert flat(Text("██░░ ▁▂▇ · ▸ → …")) == "##.. _.* - > > ~\n"
 
 
+def test_a_terminal_gets_the_live_screen(monkeypatch):
+    """The command looks the screen up when it runs, so it must still find and call it."""
+    from burn import cli, tui
+
+    opened = []
+
+    async def screen(view, remote=True):
+        opened.append((view.window, view.sort, view.limit, remote))
+
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(tui, "console_monitor", screen)
+    main(["--no-remote", "--window", "60", "--sort", "ctx", "--limit", "4e7"])
+    assert opened == [(60, "ctx", 4e7, False)]
+
+
 def test_a_piped_live_view_prints_one_frame_instead_of_taking_the_screen(monkeypatch, capsys):
-    from burn import cli
+    from burn import cli, tui
 
     async def sample(self, window, settle=0.0):
         return Snapshot(at=1000.0)
 
     monkeypatch.setattr(cli.Tailer, "sample", sample)
-    monkeypatch.setattr(cli, "console_monitor", lambda *a, **k: pytest.fail("took the screen"))
+    monkeypatch.setattr(tui, "console_monitor", lambda *a, **k: pytest.fail("took the screen"))
     main(["--no-remote"])
     assert capsys.readouterr().out.startswith("burn ")

@@ -89,7 +89,6 @@ from .query import (
     targets_sessions,
 )
 from .quota import AG_QUOTA_TIMEOUT, QUOTA_TIMEOUT
-from .state import View
 
 __all__ = [
     "BURN_SCHEMA",
@@ -169,13 +168,8 @@ async def burn_documents(
         tailer.close()
 
 
-def burn_document(snapshot: Snapshot, query: Query | View) -> dict:
-    """The machine-readable form of a snapshot: what the live view shows, as data.
-
-    Accepts a :class:`~burn.state.View` too, and uses its query.
-    """
-    if isinstance(query, View):
-        query = query.query
+def burn_document(snapshot: Snapshot, query: Query) -> dict:
+    """The machine-readable form of a snapshot: what the live view shows, as data."""
     return {
         "schema": BURN_SCHEMA,
         "at": snapshot.at,

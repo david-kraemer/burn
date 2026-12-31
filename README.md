@@ -239,7 +239,8 @@ burn verify --json | jq .summary
 Python programs can import the same data from the `burn` package. Public
 functions carry the `burn_` prefix and live at the top level; records keep
 their class names (`burn.Snapshot`, `burn.Query`, …). Submodules are
-implementation detail.
+implementation detail. `import burn` does not load the
+terminal interface (see "Package layout").
 
 ```python
 import asyncio
@@ -265,7 +266,7 @@ a report's lists may be; session rows are never cut).
 | --- | --- |
 | `async burn_latest(window=300, *, source=None, project=None, sessions=(), sort="weight", remote=True)` | One document. Waits up to ten seconds for quota data. |
 | `async burn_documents(window=300, *, interval=2.0, source=None, project=None, sessions=(), sort="weight", remote=True)` | An async generator of documents. Only the first waits for quota data. |
-| `burn_document(snapshot, query)` | The document for a `Snapshot` and `Query`. Also accepts a `View`. |
+| `burn_document(snapshot, query)` | The document for a `Snapshot` and `Query`. |
 | `async burn_tools(query=None)`, `burn_turns`, `burn_cost`, `burn_waste` | One report document, read from the transcripts. |
 | `async burn_session(targets, query=None)` | The report on the sessions with the given IDs or prefixes. |
 | `async burn_verify()` | The report on every closed Claude session. |
@@ -355,6 +356,16 @@ gaps under 15%.
 An Antigravity session's subagents run as sessions of their own, so its
 `fanout` marks usage that its row does not include. Claude's subagents are
 counted in the session that started them.
+
+## Package layout
+
+`burn.tui` is fully downstream of the rest of `burn`. It imports the library;
+the library must never import it, or `rich`, not even inside a function.
+
+The one exception is the command itself: `burn/cli.py` imports `burn.tui`
+inside the function that draws, and never on a `--json` path. Code that both
+sides need belongs in the library. `tests/test_isolation.py` checks that
+`import burn` and `--json` load neither package.
 
 ## Requirements
 

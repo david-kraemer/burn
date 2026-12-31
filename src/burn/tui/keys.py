@@ -8,7 +8,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Sequence
 
-from .model import Row
+from ..model import Row
 from .state import (
     AGENTS,
     MAX_WINDOW,

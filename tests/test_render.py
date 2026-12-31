@@ -6,12 +6,12 @@ import re
 import pytest
 from rich.console import Console
 
-from burn import views
-from burn.dashboard import _scrollbar, snapshot_dashboard
-from burn.format import HEAT, percent_tint
 from burn.model import Credits, Quota, Reading, Snapshot, Source, Spend, Usage
-from burn.state import Mode, Panel, View, table_viewport
-from burn.widgets import widget_meter
+from burn.tui import views
+from burn.tui.dashboard import _scrollbar, snapshot_dashboard
+from burn.tui.format import HEAT, percent_tint
+from burn.tui.state import Mode, Panel, View, table_viewport
+from burn.tui.widgets import widget_meter
 
 
 def plain(renderable, width=120, height=40):
@@ -238,20 +238,20 @@ def local(*fields):
 
 
 def test_a_reset_today_still_carries_its_date():
-    from burn.format import epoch_deadline
+    from burn.tui.format import epoch_deadline
 
     assert epoch_deadline(local(2026, 11, 16, 15, 30)).startswith("Mon Nov 16 15:30 ")
 
 
 def test_reset_times_have_one_width():
-    from burn.format import epoch_deadline
+    from burn.tui.format import epoch_deadline
 
     times = [local(2026, 11, 2, 1, 5), local(2026, 11, 21, 12, 59), local(2026, 11, 16, 9, 0)]
     assert len({len(epoch_deadline(t)) for t in [*times, None]}) == 1
 
 
 def test_countdowns_have_one_width():
-    from burn.format import COUNTDOWN_WIDTH, epoch_countdown
+    from burn.tui.format import COUNTDOWN_WIDTH, epoch_countdown
 
     now = local(2026, 11, 16, 9, 0)
     shown = [epoch_countdown(now + s, now) for s in (30, 45 * 60, 3 * 3600, 4 * 86400 + 12 * 3600)]
@@ -433,7 +433,7 @@ def test_no_agy_data_is_said_only_when_there_are_agy_sessions(snapshot, call):
 
 
 def test_the_plain_frame_is_ascii(snapshot, call):
-    from burn.cli import PLAIN_HEIGHT, _plain
+    from burn.tui.render import PLAIN_HEIGHT, _plain
 
     calls = [call(at=990.0, source=Source.ANTIGRAVITY, model="gemini-4-neon-high", fanout=True)]
     frame = _plain(snapshot_dashboard(every_agent(snapshot, calls=calls), View(), PLAIN_HEIGHT))
@@ -443,7 +443,7 @@ def test_the_plain_frame_is_ascii(snapshot, call):
 
 
 def test_antigravity_sessions_take_their_own_colour(snapshot, call):
-    from burn.dashboard import AGENT_STYLE
+    from burn.tui.dashboard import AGENT_STYLE
 
     assert AGENT_STYLE[Source.ANTIGRAVITY] not in {AGENT_STYLE[Source.CLAUDE],
                                                    AGENT_STYLE[Source.CODEX]}

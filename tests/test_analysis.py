@@ -342,7 +342,7 @@ def test_hits_count_uncached_input_when_nothing_is_written(call, source):
 def test_session_report_hits_count_uncached_input(call):
     from rich.console import Console
 
-    from burn.views import report_session
+    from burn.tui.views import report_session
 
     calls = [call(at=0.0, source="ag", session="g1", usage=Usage(input=100, cache_read=300))]
     console = Console(width=120, force_terminal=False, no_color=True)

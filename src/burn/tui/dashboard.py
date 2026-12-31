@@ -8,20 +8,20 @@ from rich.console import Group, RenderableType
 from rich.table import Table
 from rich.text import Text
 
-from .analysis import call_dollars, calls_block, calls_lanes, spend_projected
+from ..analysis import call_dollars, calls_block, calls_lanes, spend_projected
+from ..model import BLOCK, Credits, Quota, Reading, Row, Snapshot, Source, Spend
+from ..quota import AG_PRIMARY
+from ..text import seconds_span
 from .format import (
     epoch_countdown,
     epoch_deadline,
     model_label,
     number_quantity,
     percent_tint,
-    seconds_span,
     series_sparkline,
     text_trim,
 )
 from .keys import BINDINGS, HELP_TEXT
-from .model import BLOCK, Credits, Quota, Reading, Row, Snapshot, Source, Spend
-from .quota import AG_PRIMARY
 from .state import SORTS, Panel, View, table_viewport, view_cursor, view_rows
 from .views import report_tools, report_turns
 from .widgets import widget_meter

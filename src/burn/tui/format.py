@@ -1,4 +1,4 @@
-"""Scalar formatting: numbers, durations and names, as strings."""
+"""Scalar formatting for the screen: numbers, times, names and tints."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import datetime
 import itertools
 import re
 import time
+
+from ..text import seconds_span
 
 __all__ = []
 
@@ -44,19 +46,6 @@ def number_quantity(value: float) -> str:
     return f"{value:.0f}"
 
 
-def seconds_span(seconds: float) -> str:
-    """Format a duration as days, hours, minutes, or seconds."""
-    seconds = max(seconds, 0)
-    minutes = int(seconds // 60)
-    days, rest = divmod(minutes, 1440)
-    hours, mins = divmod(rest, 60)
-    if days:
-        return f"{days}d{hours:02d}h"
-    if hours:
-        return f"{hours}h{mins:02d}m"
-    return f"{mins}m" if minutes else f"{int(seconds)}s"
-
-
 def epoch_deadline(epoch: float | None) -> str:
     """Format a reset time in full, local, at a fixed width: ``Sat Nov 21 01:00 EST``.
 
@@ -89,16 +78,6 @@ def epoch_countdown(epoch: float | None, now: float) -> str:
     return f"{seconds_span(now - epoch):>{SPAN_WIDTH}} ago"
 
 
-def iso_epoch(text: str | None) -> float | None:
-    """Parse an ISO 8601 timestamp, or return None."""
-    if not text:
-        return None
-    try:
-        return datetime.datetime.fromisoformat(text).timestamp()
-    except ValueError:
-        return None
-
-
 def model_label(model: str) -> str:
     """Remove the vendor prefix and build date from a model name."""
     for prefix in ("claude-", "gpt-", "gemini-"):
@@ -113,11 +92,6 @@ def text_trim(text: str, width: int) -> str:
     if width <= 0:
         return ""
     return text[: width - 1] + "…"
-
-
-def id_short(identifier: str) -> str:
-    """Shorten a session ID; it's a grouping key, so keep 12 chars for collision resistance."""
-    return identifier[:12]
 
 
 def percent_tint(percent: float) -> str:

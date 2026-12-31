@@ -6,8 +6,8 @@ import threading
 import pytest
 from rich.console import Console
 
-from burn.app import _split, console_monitor
-from burn.state import View
+from burn.tui.app import _split, console_monitor
+from burn.tui.state import View
 
 
 def test_a_burst_of_input_splits_into_individual_keys():
@@ -42,8 +42,8 @@ class Keys:
 def scripted(monkeypatch):
     """Drive the loop from a script of keys, over an empty transcript tree."""
     def drive(keys, sampler=None):
-        from burn import app
         from burn.model import Snapshot
+        from burn.tui import app
 
         monkeypatch.setattr(app, "_keyboard", lambda: Keys(keys))
         seen = []
@@ -54,7 +54,8 @@ def scripted(monkeypatch):
 
         monkeypatch.setattr(app.Tailer, "sample", sample)
         console = Console(width=100, height=30, force_terminal=False, no_color=True)
-        asyncio.run(asyncio.wait_for(console_monitor(console, View(interval=0.01)), timeout=5))
+        running = console_monitor(View(interval=0.01), console=console)
+        asyncio.run(asyncio.wait_for(running, timeout=5))
         return seen
 
     return drive
@@ -80,8 +81,8 @@ def test_a_sample_in_flight_does_not_block_the_quit_key(monkeypatch):
     The first sample runs before the app enters the alternate screen, so the
     opening frame has data in it. Every later sample overlaps the keyboard.
     """
-    from burn import app
     from burn.model import Snapshot
+    from burn.tui import app
 
     monkeypatch.setattr(app, "_keyboard", lambda: Keys(["q"]))
     taken = []
@@ -94,7 +95,7 @@ def test_a_sample_in_flight_does_not_block_the_quit_key(monkeypatch):
 
     monkeypatch.setattr(app.Tailer, "sample", sample)
     console = Console(width=100, height=30, force_terminal=False, no_color=True)
-    asyncio.run(asyncio.wait_for(console_monitor(console, View(interval=0.0)), timeout=3))
+    asyncio.run(asyncio.wait_for(console_monitor(View(interval=0.0), console=console), timeout=3))
 
 
 def test_a_real_sample_leaves_the_event_loop_free(monkeypatch, tmp_path):
@@ -127,7 +128,8 @@ def test_a_real_sample_leaves_the_event_loop_free(monkeypatch, tmp_path):
 
 def test_the_loop_solves_rates_before_it_draws(monkeypatch):
     """At the first frame, and again when a later sample finds a new epoch."""
-    from burn import analysis, app
+    from burn import analysis
+    from burn.tui import app
 
     solvers = []
     monkeypatch.setattr(
@@ -155,7 +157,7 @@ def test_the_loop_solves_rates_before_it_draws(monkeypatch):
 
     monkeypatch.setattr(app.Tailer, "sample", sample)
     console = Console(width=100, height=30, force_terminal=False, no_color=True)
-    asyncio.run(asyncio.wait_for(console_monitor(console, View(interval=60.0)), timeout=5))
+    asyncio.run(asyncio.wait_for(console_monitor(View(interval=60.0), console=console), timeout=5))
     assert drawn[0] == 1, "the first frame must find rates solved"
     assert len(solvers) == 2
     assert all(solver is not threading.main_thread() for solver in solvers)

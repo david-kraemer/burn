@@ -1,9 +1,9 @@
 """The keypress reducer: pure, so it can be exercised a keystroke at a time."""
 
 from burn.analysis import snapshot_table
-from burn.keys import key_apply
 from burn.model import Usage
-from burn.state import MAX_WINDOW, MIN_WINDOW, Mode, Panel, View, view_cursor
+from burn.tui.keys import key_apply
+from burn.tui.state import MAX_WINDOW, MIN_WINDOW, Mode, Panel, View, view_cursor
 
 
 def table(snapshot, call, sessions=("aaa", "bbb", "ccc")):

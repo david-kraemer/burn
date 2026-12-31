@@ -4,8 +4,9 @@ import dataclasses
 
 import pytest
 
-from burn import Query, Reconciliation, Source, Usage, View
+from burn import Query, Reconciliation, Source, Usage
 from burn.query import (
+    SORT_FIELDS,
     calls_detail,
     calls_recreation,
     calls_rollup,
@@ -18,7 +19,7 @@ from burn.query import (
     session_matches,
     targets_sessions,
 )
-from burn.state import view_rows
+from burn.tui.state import SORTS, View, view_rows
 
 
 @pytest.fixture
@@ -143,6 +144,16 @@ def test_a_view_carries_its_query():
 ])
 def test_view_rows_are_the_rows_of_its_query(view, mixed):
     assert view_rows(view, mixed) == query_rows(view.query, mixed)
+
+
+def test_the_screen_sorts_by_the_fields_the_command_line_offers():
+    assert tuple(field for field, _ in SORTS) == SORT_FIELDS
+
+
+@pytest.mark.parametrize("field", SORT_FIELDS)
+def test_every_sort_field_orders_the_session_table(field, mixed):
+    values = [getattr(row, field) for row in query_rows(Query(sort=field), mixed)]
+    assert values == sorted(values, reverse=True)
 
 
 def test_top_does_not_cut_the_session_table(mixed):

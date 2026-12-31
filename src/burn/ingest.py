@@ -10,7 +10,6 @@ import pathlib
 import time
 from collections.abc import Callable, Iterable, Iterator
 
-from .format import id_short, iso_epoch, seconds_span
 from .model import (
     FANOUT_TOOLS,
     Call,
@@ -22,6 +21,7 @@ from .model import (
     Usage,
 )
 from .quota import QUOTA_TTL, ag_reading, ag_shape, quota_reading, quota_shape
+from .text import id_short, iso_epoch, seconds_span
 
 __all__ = ["Tailer"]
 
