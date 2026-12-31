@@ -22,9 +22,10 @@ from collections.abc import AsyncIterator
 from rich.console import Console
 from rich.live import Live
 
-from ..analysis import rates_ready
-from ..ingest import Tailer
+from ..api import snapshot_sampled
 from ..model import Snapshot
+from ..quota import QuotaService
+from ..store import MemoryStore
 from .dashboard import snapshot_dashboard
 from .keys import key_apply
 from .state import View, view_rows
@@ -34,17 +35,21 @@ __all__ = ["console_monitor"]
 CSI = "\x1b["
 
 
-async def console_monitor(
-    view: View, remote: bool = True, console: Console | None = None
-) -> None:
-    """Redraw on a timer or after a keypress."""
-    console = Console() if console is None else console
-    tailer = Tailer(remote=remote)
+def console_monitor(view: View, remote: bool = True, console: Console | None = None) -> None:
+    """Redraw on a timer or after a keypress, until the quit key."""
+    asyncio.run(_monitor(view, remote, Console() if console is None else console))
+
+
+# -------------------------------------------------------------------- internals
+
+
+async def _monitor(view: View, remote: bool, console: Console) -> None:
+    store, quotas = MemoryStore(), QuotaService(remote=remote)
     async with _keyboard() as pressed:
         # Sample before the alternate screen so the first frame isn't empty.
         # Do not wait for quota data. Use the cached window shape for meter
         # height. Add the values after the request completes.
-        snapshot = await _sampled(tailer, view.window)
+        snapshot = await asyncio.to_thread(snapshot_sampled, store, quotas, view.window)
         with Live(console=console, screen=True, auto_refresh=False) as live:
             sampling: asyncio.Task[Snapshot] | None = None
             waiting: asyncio.Task[str] | None = None
@@ -56,7 +61,9 @@ async def console_monitor(
                     live.update(frame, refresh=True)
                     now = time.monotonic()
                     if sampling is None and not view.paused and (resample_now or now >= due):
-                        sampling = asyncio.create_task(_sampled(tailer, view.window))
+                        sampling = asyncio.create_task(
+                            asyncio.to_thread(snapshot_sampled, store, quotas, view.window)
+                        )
                         resample_now = False
                     if waiting is None:
                         waiting = asyncio.create_task(pressed.get())
@@ -88,20 +95,9 @@ async def console_monitor(
                             resample_now = True
                         view = updated
             finally:
-                tailer.close()
                 for task in (sampling, waiting):
                     if task is not None:
                         task.cancel()
-
-
-# -------------------------------------------------------------------- internals
-
-
-async def _sampled(tailer: Tailer, window: int) -> Snapshot:
-    """Return a snapshot whose billing rates are solved, so drawing it never scans."""
-    snapshot = await tailer.sample(window)
-    await rates_ready()
-    return snapshot
 
 
 @contextlib.asynccontextmanager

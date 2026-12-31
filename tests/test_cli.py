@@ -73,10 +73,7 @@ def test_the_source_flag_narrows_the_one_shot_views(busy):
 def test_once_prints_a_frame_and_returns(monkeypatch, capsys):
     from burn import cli
 
-    async def sample(self, window, settle=0.0):
-        return Snapshot(at=1000.0)
-
-    monkeypatch.setattr(cli.Tailer, "sample", sample)
+    monkeypatch.setattr(cli, "snapshot_read", lambda window, remote=False: Snapshot(at=1000.0))
     main(["--once"])
     assert "burn" in capsys.readouterr().out
 
@@ -85,16 +82,23 @@ def test_only_live_view_requests_quota(monkeypatch):
     from burn import cli
 
     asked = []
-
-    async def sample(self, window, settle=0.0):
-        asked.append((self._remote, settle > 0))
-        return Snapshot(at=1000.0)
-
-    monkeypatch.setattr(cli.Tailer, "sample", sample)
+    monkeypatch.setattr(
+        cli, "snapshot_read",
+        lambda window, *, remote: asked.append((window, remote)) or Snapshot(at=1000.0),
+    )
     main(["--once"])
     main(["--once", "--no-remote"])
-    main(["waste"])
-    assert asked == [(True, True), (False, False), (False, False)]
+    main(["waste", "--window", "60"])
+    assert asked == [(300, True), (300, False), (60, False)]
+
+
+def test_verify_reads_only_the_closed_sessions(monkeypatch, capsys):
+    """A sample would solve the billing rates first, and scan every transcript twice."""
+    from burn import cli
+
+    monkeypatch.setattr(cli, "snapshot_read", lambda *a, **k: pytest.fail("sampled"))
+    main(["verify"])
+    assert "No closed sessions" in capsys.readouterr().out
 
 
 def test_json_document_lists_one_row_per_session(busy):
@@ -116,12 +120,10 @@ def test_follow_without_json_is_rejected():
 @pytest.fixture
 def sampled(monkeypatch, busy):
     """Every command reads ``busy``; none reads the disk."""
-    from burn import cli
+    from burn import api, cli
 
-    async def sample(self, window, settle=0.0):
-        return busy
-
-    monkeypatch.setattr(cli.Tailer, "sample", sample)
+    for module in (api, cli):
+        monkeypatch.setattr(module, "snapshot_read", lambda window, remote=False: busy)
 
 
 def document(capsys, *argv):
@@ -199,15 +201,9 @@ def test_the_project_flag_narrows_the_text_views(sampled, capsys):
     assert "spade" in out and "burn" not in out
 
 
-def test_json_keeps_the_sort_flag(monkeypatch, capsys, busy):
+def test_json_keeps_the_sort_flag(sampled, capsys):
     import json
 
-    from burn import cli
-
-    async def sample(self, window, settle=0.0):
-        return busy
-
-    monkeypatch.setattr(cli.Tailer, "sample", sample)
     main(["--json", "--no-remote", "--sort", "session", "--window", "60"])
     doc = json.loads(capsys.readouterr().out)
     assert [row["session"] for row in doc["sessions"]] == ["bbb", "aaa"]
@@ -219,7 +215,7 @@ def test_follow_prints_one_compact_document_per_line(monkeypatch, capsys, busy):
 
     from burn import burn_document, cli
 
-    async def documents(window, **kwargs):
+    def documents(window, **kwargs):
         for _ in range(3):
             yield burn_document(busy, Query(window=window))
 
@@ -268,10 +264,7 @@ def test_follow_exits_quietly_on_interrupt(tmp_path):
 def test_piped_views_print_plain_ascii(name, monkeypatch, capsys, busy):
     from burn import cli
 
-    async def sample(self, window, settle=0.0):
-        return busy
-
-    monkeypatch.setattr(cli.Tailer, "sample", sample)
+    monkeypatch.setattr(cli, "snapshot_read", lambda window, remote=False: busy)
     main([name, "aaa"] if name == "session" else [name])
     out = capsys.readouterr().out
     assert out.strip() and out.isascii() and "\x1b" not in out
@@ -292,7 +285,7 @@ def test_a_terminal_gets_the_live_screen(monkeypatch):
 
     opened = []
 
-    async def screen(view, remote=True):
+    def screen(view, remote=True):
         opened.append((view.window, view.sort, view.limit, remote))
 
     monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True, raising=False)
@@ -304,10 +297,7 @@ def test_a_terminal_gets_the_live_screen(monkeypatch):
 def test_a_piped_live_view_prints_one_frame_instead_of_taking_the_screen(monkeypatch, capsys):
     from burn import cli, tui
 
-    async def sample(self, window, settle=0.0):
-        return Snapshot(at=1000.0)
-
-    monkeypatch.setattr(cli.Tailer, "sample", sample)
+    monkeypatch.setattr(cli, "snapshot_read", lambda window, remote=False: Snapshot(at=1000.0))
     monkeypatch.setattr(tui, "console_monitor", lambda *a, **k: pytest.fail("took the screen"))
     main(["--no-remote"])
     assert capsys.readouterr().out.startswith("burn ")

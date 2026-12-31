@@ -8,9 +8,9 @@ from rich.console import Group, RenderableType
 from rich.table import Table
 from rich.text import Text
 
+from ..agents import HARNESSES, AgentStyle
 from ..analysis import call_dollars, calls_block, calls_lanes, spend_projected
 from ..model import BLOCK, Credits, Quota, Reading, Row, Snapshot, Source, Spend
-from ..quota import AG_PRIMARY
 from ..text import seconds_span
 from .format import (
     epoch_countdown,
@@ -36,10 +36,9 @@ ZOOM_LINES = 13
 # meters separately. The number of windows can change.
 CHROME = 10
 
-AGENT_STYLE = {Source.CLAUDE: "cyan", Source.CODEX: "magenta", Source.ANTIGRAVITY: "bright_blue"}
-# Meter labels start with these. Every label is LABEL_WIDTH wide, so the
-# brackets of every agent's meters line up.
-AGENT_PREFIX = {Source.CLAUDE: "Claude ", Source.CODEX: "Codex ", Source.ANTIGRAVITY: "Gemini "}
+STYLES = {harness.source: harness.style for harness in HARNESSES}
+COLORS = {source: style.color for source, style in STYLES.items()}
+# Every meter's label is this wide, so the brackets of every agent line up.
 LABEL_WIDTH = 12
 FRESH = 20  # a session first seen this recently is highlighted
 IDLE = 120  # a session silent this long is dimmed
@@ -106,62 +105,38 @@ def _meters(snapshot: Snapshot, view: View) -> list[Text]:
 
     Quota is account-wide, so the agent filter does not narrow the meters.
     """
-    return [*_claude_meters(snapshot, view), *_codex_meters(snapshot), *_ag_meters(snapshot)]
+    return [line for source in STYLES for line in _agent_meters(source, snapshot, view)]
 
 
-def _claude_meters(snapshot: Snapshot, view: View) -> list[Text]:
-    """Render Claude quota windows and extra-usage credits."""
-    reading = snapshot.quotas.get(Source.CLAUDE)
+def _agent_meters(source: Source, snapshot: Snapshot, view: View) -> list[Text]:
+    """Render one agent's quota windows, then its credits."""
+    style = STYLES[source]
+    reading = snapshot.quotas.get(source)
     if reading is None:
-        return [_local_meter(snapshot, view)]
+        return _unread(source, snapshot, view)
     drawn = [
-        _quota_meter(Source.CLAUDE, window, snapshot.at, reading.pending)
+        _quota_meter(style, window, snapshot.at, reading.pending)
         for window in reading.windows
+        # An idle model group costs no rows, unless it is the one always shown.
+        if style.primary in (None, window.scope) or not _untouched(window)
     ]
     if reading.spend is not None:
-        drawn.append(_spend_meter(reading.spend, reading.pending))
-    return _aged(drawn, reading, snapshot.at) or [_local_meter(snapshot, view)]
-
-
-def _codex_meters(snapshot: Snapshot) -> list[Text]:
-    """Render Codex quota windows from shortest to longest."""
-    reading = snapshot.quotas.get(Source.CODEX)
-    if reading is None or not reading.windows:
-        return [
-            Text.assemble(
-                (AGENT_PREFIX[Source.CODEX].ljust(LABEL_WIDTH), AGENT_STYLE[Source.CODEX]),
-                ("no rate-limit event seen", "dim"),
-            )
-        ]
-    drawn = [
-        _quota_meter(Source.CODEX, window, snapshot.at, reading.pending)
-        for window in reading.windows
-    ]
-    return _aged(drawn, reading, snapshot.at)
-
-
-def _ag_meters(snapshot: Snapshot) -> list[Text]:
-    """Render Antigravity quota windows and its credit balance.
-
-    Always draw the primary scope. Draw another scope's window once it has
-    been used, so an idle model group costs no rows. With no quota data, say
-    so if Antigravity sessions are present; otherwise draw nothing.
-    """
-    style = AGENT_STYLE[Source.ANTIGRAVITY]
-    reading = snapshot.quotas.get(Source.ANTIGRAVITY)
-    if reading is None:
-        if any(c.source == Source.ANTIGRAVITY for c in snapshot.calls):
-            label = AGENT_PREFIX[Source.ANTIGRAVITY].ljust(LABEL_WIDTH)
-            return [Text.assemble((label, style), ("no quota data", "dim"))]
-        return []
-    drawn = [
-        _quota_meter(Source.ANTIGRAVITY, window, snapshot.at, reading.pending)
-        for window in reading.windows
-        if window.scope == AG_PRIMARY or not _untouched(window)
-    ]
+        drawn.append(_spend_meter(style, reading.spend, reading.pending))
     if reading.credits is not None:
-        drawn.append(_balance_meter(reading.credits, reading.pending))
+        drawn.append(_balance_meter(style, reading.credits, reading.pending))
+    if not drawn and not style.optional:
+        return _unread(source, snapshot, view)
     return _aged(drawn, reading, snapshot.at)
+
+
+def _unread(source: Source, snapshot: Snapshot, view: View) -> list[Text]:
+    """Stand in for the meters of an agent with no quota data."""
+    style = STYLES[source]
+    if style.unread is None:
+        return [_local_meter(source, snapshot, view)]
+    if style.optional and not any(call.source == source for call in snapshot.calls):
+        return []
+    return [Text.assemble(_label(style, ""), (style.unread, "dim"))]
 
 
 def _aged(drawn: list[Text], reading: Reading, now: float) -> list[Text]:
@@ -171,30 +146,29 @@ def _aged(drawn: list[Text], reading: Reading, now: float) -> list[Text]:
     return drawn
 
 
-def _label(source: Source, name: str) -> tuple[str, str]:
-    """Return a meter's fixed-width label and its agent's style."""
-    return (f"{AGENT_PREFIX[source]}{name}".ljust(LABEL_WIDTH)[:LABEL_WIDTH], AGENT_STYLE[source])
+def _label(style: AgentStyle, name: str) -> tuple[str, str]:
+    """Return a meter's fixed-width label and its agent's color."""
+    return (f"{style.label} {name}".ljust(LABEL_WIDTH)[:LABEL_WIDTH], style.color)
 
 
-def _quota_meter(source: Source, window: Quota, now: float, unread: bool = False) -> Text:
+def _quota_meter(style: AgentStyle, window: Quota, now: float, unread: bool = False) -> Text:
     """Render one quota window.
 
     If a window is pending, keep its row and width. Show no value until the
     request completes. The reset columns are fixed-width; the scope and the
     governing mark trail them so they cannot push the times out of line.
-    Antigravity's primary scope repeats its label, so it is left out.
+    An agent's primary scope repeats its label, so it is left out.
     """
-    redundant = source == Source.ANTIGRAVITY and window.scope == AG_PRIMARY
-    scope = None if redundant else window.scope
+    scope = None if window.scope == style.primary else window.scope
     if unread:
         return Text.assemble(
-            _label(source, window.name),
+            _label(style, window.name),
             widget_meter(0.0, METER_WIDTH, "dim"),
             (UNREAD, "dim"),
             (f"  {scope}", "dim") if scope else "",
         )
     return Text.assemble(
-        _label(source, window.name),
+        _label(style, window.name),
         widget_meter(window.used_percent / 100, METER_WIDTH),
         f" {window.used_percent:5.1f}%",
         (_idle(now) if _untouched(window) else _reset(window.resets_at, now), "dim"),
@@ -203,45 +177,44 @@ def _quota_meter(source: Source, window: Quota, now: float, unread: bool = False
     )
 
 
-def _spend_meter(credits: Spend, unread: bool = False) -> Text:
-    """Render Claude's extra-usage credits used against their cap."""
+def _spend_meter(style: AgentStyle, credits: Spend, unread: bool = False) -> Text:
+    """Render extra-usage credits used against their cap."""
     if unread:
         return Text.assemble(
-            _label(Source.CLAUDE, "cred"), widget_meter(0.0, METER_WIDTH, "dim"), (UNREAD, "dim")
+            _label(style, "cred"), widget_meter(0.0, METER_WIDTH, "dim"), (UNREAD, "dim")
         )
     used = credits.used_percent
     return Text.assemble(
-        _label(Source.CLAUDE, "cred"),
+        _label(style, "cred"),
         widget_meter(used / 100, METER_WIDTH),
         f" {used:5.1f}%",
         (f"  ${credits.used:,.2f} of ${credits.cap:,.2f}", "dim"),
     )
 
 
-def _balance_meter(credits: Credits, unread: bool = False) -> Text:
-    """Render Antigravity's credit balance. It has no cap, so it has no bar."""
+def _balance_meter(style: AgentStyle, credits: Credits, unread: bool = False) -> Text:
+    """Render a credit balance. It has no cap, so it has no bar."""
     if unread:
         return Text.assemble(
-            _label(Source.ANTIGRAVITY, "cred"),
-            widget_meter(0.0, METER_WIDTH, "dim"),
-            (UNREAD, "dim"),
+            _label(style, "cred"), widget_meter(0.0, METER_WIDTH, "dim"), (UNREAD, "dim")
         )
     return Text.assemble(
-        _label(Source.ANTIGRAVITY, "cred"),
+        _label(style, "cred"),
         (f"{credits.remaining:,} remaining", "" if credits.remaining else "dim"),
     )
 
 
-def _local_meter(snapshot: Snapshot, view: View) -> Text:
+def _local_meter(source: Source, snapshot: Snapshot, view: View) -> Text:
     """Render a five-hour estimate from local transcripts.
 
     This meter measures weighted tokens. It does not measure account quota. If
     ``--limit`` is not set, show elapsed time. Reported quota windows replace it.
     """
-    made = snapshot.from_agent(Source.CLAUDE).calls
+    label = (f"{STYLES[source].label} 5h ", STYLES[source].color)
+    made = snapshot.from_agent(source).calls
     start = calls_block(made, snapshot.at)
     if start is None:
-        return Text.assemble(("Claude 5h ", "cyan"), ("  idle", "dim"))
+        return Text.assemble(label, ("  idle", "dim"))
 
     inside = [c for c in made if c.at >= start]
     spent = sum(c.weight for c in inside)
@@ -249,14 +222,14 @@ def _local_meter(snapshot: Snapshot, view: View) -> Text:
     elapsed = snapshot.at - start
     left = max(BLOCK - elapsed, 0.0)
     if view.limit:
-        fraction, style = spent / view.limit, "cyan"
+        fraction, style = spent / view.limit, STYLES[source].color
         tail = f"{number_quantity(spent)}/{number_quantity(view.limit)}"
     else:
         # No allowance: show elapsed time. Dim the meter to mark it as an estimate.
         fraction, style = elapsed / BLOCK, "dim"
         tail = f"{number_quantity(spent)} spent, no --limit set"
     return Text.assemble(
-        ("Claude 5h ", "cyan"),
+        label,
         widget_meter(fraction, METER_WIDTH, style),
         f" {tail}",
         (f" →{number_quantity(spend_projected(spent, elapsed, left))}", "dim"),
@@ -273,7 +246,7 @@ def _burn_lanes(snapshot: Snapshot, view: View) -> RenderableType:
     drawn = [
         Text.assemble(
             (f"burn {source} ", "dim"),
-            (series_sparkline(values, max(values)), AGENT_STYLE.get(source, "")),
+            (series_sparkline(values, max(values)), COLORS.get(source, "")),
             (f"  peak {number_quantity(max(values))}/{seconds_span(step)}", "dim"),
         )
         for source, values in sorted(series.items())
@@ -296,7 +269,7 @@ def _sessions(shown: list[Row], view: View, now: float, at: int, offset: int) ->
         style = "on grey23" if here else ("dim" if now - row.last > IDLE else "")
         table.add_row(
             "▸" if here else " ",
-            Text(row.source, style=AGENT_STYLE.get(row.source, "")),
+            Text(row.source, style=COLORS.get(row.source, "")),
             Text(
                 row.session + ("⑂" if row.fanout else ""),
                 style="green" if now - row.first < FRESH else "",

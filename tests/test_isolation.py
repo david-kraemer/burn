@@ -43,11 +43,11 @@ def test_the_json_stream_loads_neither(tmp_path):
 import burn.cli
 endless = burn.cli.burn_documents
 
-async def two(*args, **kwargs):
+def two(*args, **kwargs):
     stream = endless(*args, **kwargs)
-    yield await anext(stream)
-    yield await anext(stream)
-    await stream.aclose()
+    yield next(stream)
+    yield next(stream)
+    stream.close()
 
 burn.cli.burn_documents = two
 burn.cli.main(["--json", "--follow", "--no-remote", "--interval", "0.01"])

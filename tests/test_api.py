@@ -1,10 +1,9 @@
 """The programmatic interface: the snapshot document, once and as a stream."""
 
-import asyncio
 import importlib
+import itertools
 import json
 import pkgutil
-import threading
 import time
 
 import pytest
@@ -20,8 +19,9 @@ from burn import (
     Source,
     Spend,
     Usage,
-    ingest,
 )
+from burn.agents import ClaudeHarness
+from burn.store import MemoryStore
 
 # The command and what it draws with: parts of the package that `import burn` leaves out.
 PROGRAM = {"burn.__main__", "burn.cli", "burn.tui"}
@@ -296,15 +296,13 @@ def record(message_id, session="11111111-2222-3333"):
 
 @pytest.fixture
 def tree(monkeypatch, tmp_path):
-    """An empty Claude tree and a log of every (file, offset) the Tailer reads from."""
+    """An empty Claude tree, and a log of how many lines of a file each read parsed."""
     root = tmp_path / "claude"
-    monkeypatch.setattr(ingest, "TREES", ((root, Source.CLAUDE, "*/*.jsonl"),))
-    reads = []
-    tail = ingest._tail
+    monkeypatch.setattr("burn.store.HARNESSES", (ClaudeHarness(root),))
+    reads, parse = [], ClaudeHarness.parse
     monkeypatch.setattr(
-        ingest,
-        "_tail",
-        lambda path, offset: reads.append((path.name, offset)) or tail(path, offset),
+        ClaudeHarness, "parse",
+        lambda self, lines, carry: reads.append(len(lines)) or parse(self, lines, carry),
     )
     path = root / "-proj" / "s.jsonl"
     path.parent.mkdir(parents=True)
@@ -319,7 +317,7 @@ def append(path, *records):
 def test_latest_returns_one_document(tree):
     path, _ = tree
     append(path, record("m1"))
-    doc = asyncio.run(burn.burn_latest(60, remote=False))
+    doc = burn.burn_latest(60, remote=False)
     assert [row["session"] for row in doc["sessions"]] == ["11111111-222"]
 
 
@@ -328,31 +326,29 @@ def test_latest_filters_by_session_and_project(tree):
     append(path, record("m1"), record("m2", session="99999999-8888-7777"))
 
     def sessions(**filters):
-        doc = asyncio.run(burn.burn_latest(60, remote=False, **filters))
+        doc = burn.burn_latest(60, remote=False, **filters)
         return [row["session"] for row in doc["sessions"]]
 
     assert sessions(sessions=["99999999-8888-7777"]) == ["99999999-888"]
     assert len(sessions(project="proj")) == 2 and sessions(project="nosuch") == []
 
 
-def test_reports_read_the_transcripts_and_never_ask_for_quota(tree, monkeypatch):
+def test_reports_read_the_transcripts_and_never_ask_for_quota(tree, monkeypatch, asked):
     path, _ = tree
     append(path, record("m1"))
-    asked = []
-    sample = ingest.Tailer.sample
-
-    async def spied(self, window, settle=0.0):
-        asked.append((window, self._remote, settle))
-        return await sample(self, window, settle)
-
-    monkeypatch.setattr(ingest.Tailer, "sample", spied)
+    windows = []
+    sync = MemoryStore.sync
+    monkeypatch.setattr(
+        MemoryStore, "sync", lambda self, window: windows.append(window) or sync(self, window)
+    )
     query = Query(window=60)
     for report in (burn.burn_tools, burn.burn_turns, burn.burn_cost, burn.burn_waste):
-        assert asyncio.run(report(query))["window_minutes"] == 60
-    doc = asyncio.run(burn.burn_session("11111111-2222-3333", query))
+        assert report(query)["window_minutes"] == 60
+    doc = burn.burn_session("11111111-2222-3333", query)
     assert doc["matched"] == {"11111111-2222-3333": ["11111111-222"]}
-    assert asked == [(60, False, 0.0)] * 5
-    assert asyncio.run(burn.burn_tools())["window_minutes"] == 300
+    assert windows == [60] * 5
+    assert burn.burn_tools()["window_minutes"] == 300
+    assert asked == []
 
 
 def test_verify_reads_the_closed_sessions(monkeypatch):
@@ -361,59 +357,82 @@ def test_verify_reads_the_closed_sessions(monkeypatch):
     monkeypatch.setattr(
         api, "transcripts_audit", lambda: [Reconciliation("a", 50.0, 100.0, False)]
     )
-    assert asyncio.run(burn.burn_verify())["summary"]["count"] == 1
+    assert burn.burn_verify()["summary"]["count"] == 1
 
 
 def test_documents_read_only_what_was_appended(tree):
     path, reads = tree
     append(path, record("m1"))
-
-    async def run():
-        found = []
-        stream = burn.burn_documents(60, interval=0.01, remote=False)
-        found.append(await anext(stream))
-        append(path, record("m2", session="99999999-8888"))
-        found.append(await anext(stream))
-        await stream.aclose()
-        return found
-
-    first, second = asyncio.run(run())
+    stream = burn.burn_documents(60, interval=0.01, remote=False)
+    first = next(stream)
+    append(path, record("m2", session="99999999-8888"))
+    second = next(stream)
+    stream.close()
     assert len(first["sessions"]) == 1
     assert len(second["sessions"]) == 2
-    offsets = [offset for name, offset in reads if name == "s.jsonl"]
-    assert offsets[0] == 0 and offsets[-1] > 0, "the second read must resume, not re-parse"
+    assert reads == [1, 1], "the second read must resume, not re-parse"
 
 
-def test_documents_close_their_tailer_when_the_consumer_stops(tree, monkeypatch):
-    closed = []
-    monkeypatch.setattr(ingest.Tailer, "close", lambda self: closed.append(self))
-
-    async def run():
-        stream = burn.burn_documents(60, interval=0.01, remote=False)
-        await anext(stream)
-        await stream.aclose()
-
-    asyncio.run(run())
-    assert len(closed) == 1
+# ----------------------------------------------------------------- quota and time
 
 
-def test_documents_wait_for_quota_only_on_the_first_sample(monkeypatch):
+@pytest.fixture
+def asked(monkeypatch):
+    """Replace the accounts with one that logs each poll and answers in 0.3 seconds."""
+    polls = []
+
+    class Account:
+        source, timeout = Source.CLAUDE, 5.0
+
+        def fetch(self):
+            polls.append(time.monotonic())
+            time.sleep(0.3)
+            return Reading(at=time.time())
+
+    monkeypatch.setattr("burn.quota.ACCOUNTS", (Account(),))
+    return polls
+
+
+def test_latest_reads_while_it_waits_for_quota(tree, asked, monkeypatch):
+    """One after the other, the read and the request would take 0.6 seconds."""
+    sync = MemoryStore.sync
+    monkeypatch.setattr(
+        MemoryStore, "sync", lambda self, window: time.sleep(0.3) or sync(self, window)
+    )
+    started = time.monotonic()
+    assert list(burn.burn_latest(60)["quotas"]) == ["cc"] and len(asked) == 1
+    assert time.monotonic() - started < 0.5
+
+
+def test_documents_wait_for_quota_only_on_the_first_sample(tree, monkeypatch):
     waits = []
+    sampled = burn.api.snapshot_sampled
+    monkeypatch.setattr(
+        burn.api, "snapshot_sampled",
+        lambda *args, settle: waits.append(settle) or sampled(*args, settle=settle),
+    )
+    stream = burn.burn_documents(60, interval=0.0, remote=False)
+    assert len(list(itertools.islice(stream, 3))) == 3
+    stream.close()
+    assert waits == [burn.api.SETTLE, 0.0, 0.0]
 
-    async def sample(self, window, settle=0.0):
-        waits.append(settle)
-        return Snapshot(at=1.0)
 
-    monkeypatch.setattr(ingest.Tailer, "sample", sample)
+def test_a_slow_first_document_does_not_cut_the_next_interval_short(tree, asked):
+    """The quota wait can be longer than the interval."""
+    stream = burn.burn_documents(60, interval=0.2)
+    assert next(stream)["quotas"]
+    started = time.monotonic()
+    next(stream)
+    stream.close()
+    assert time.monotonic() - started >= 0.18
 
-    async def run():
-        stream = burn.burn_documents(60, interval=0.0)
-        for _ in range(3):
-            await anext(stream)
-        await stream.aclose()
 
-    asyncio.run(run())
-    assert waits[0] > 0 and waits[1:] == [0.0, 0.0]
+def test_the_wait_outlasts_every_accounts_deadline():
+    """An answer cut off at its deadline, such as windows without credits, still counts."""
+    assert all(account.timeout < burn.api.SETTLE for account in burn.ACCOUNTS)
+
+
+# ---------------------------------------------------------------- public surface
 
 
 def exported(package):
@@ -423,6 +442,9 @@ def exported(package):
         if info.name in PROGRAM:
             continue
         module = importlib.import_module(info.name)
+        if info.ispkg:  # Its __init__ only gathers what its own modules export.
+            names |= exported(module)
+            continue
         assert "__all__" in vars(module), f"{info.name} defines no __all__"
         names |= set(module.__all__)
     return names
@@ -447,50 +469,44 @@ def test_the_terminal_surface_is_its_own_namespace():
 
 
 @pytest.fixture
-def solvers(monkeypatch, reported):
-    """Sample a fixed snapshot, and list the thread of each rate solve."""
-    from burn import analysis, api
+def solves(monkeypatch, tree):
+    """Record one Claude call, and count the rate solves."""
+    from burn import analysis
 
-    async def sample(self, window, settle=0.0):
-        return reported
-
-    threads = []
-    monkeypatch.setattr(api.Tailer, "sample", sample)
+    append(tree[0], record("m1"))
+    made = []
     monkeypatch.setattr(
-        analysis, "_solve_rates",
-        lambda: threads.append(threading.current_thread()) or {"claude-opus-5": (2.0, 1)},
+        analysis, "_solve_rates", lambda: made.append(1) or {"claude-opus-5": (2.0, 1)}
     )
-    return threads
-
-
-def test_latest_solves_rates_off_the_event_loop(solvers):
-    doc = asyncio.run(burn.burn_latest(remote=False))
-    assert doc["sessions"][0]["cost"] > 0
-    assert len(solvers) == 1 and solvers[0] is not threading.main_thread()
+    return made
 
 
 @pytest.mark.parametrize(
     "report",
     [
+        lambda: burn.burn_latest(remote=False),
         burn.burn_tools,
         burn.burn_turns,
         burn.burn_cost,
         burn.burn_waste,
         lambda: burn.burn_session("any"),
     ],
-    ids=["tools", "turns", "cost", "waste", "session"],
+    ids=["latest", "tools", "turns", "cost", "waste", "session"],
 )
-def test_reports_solve_rates_off_the_event_loop(solvers, report):
-    asyncio.run(report())
-    assert len(solvers) == 1 and solvers[0] is not threading.main_thread()
+def test_every_document_is_priced_from_one_solve(solves, report):
+    report()
+    assert solves == [1]
 
 
-def test_documents_solve_rates_once_off_the_event_loop(solvers):
-    async def run():
-        stream = burn.burn_documents(interval=0.0, remote=False)
-        docs = [await anext(stream) for _ in range(3)]
-        await stream.aclose()
-        return docs
+def test_documents_solve_rates_once(solves):
+    stream = burn.burn_documents(interval=0.0, remote=False)
+    docs = list(itertools.islice(stream, 3))
+    stream.close()
+    assert all(doc["sessions"][0]["cost"] > 0 for doc in docs)
+    assert solves == [1]
 
-    assert all(doc["sessions"][0]["cost"] > 0 for doc in asyncio.run(run()))
-    assert len(solvers) == 1 and solvers[0] is not threading.main_thread()
+
+def test_verify_solves_no_rates(solves):
+    """Solving scans every transcript, and verify is about to do that itself."""
+    burn.burn_verify()
+    assert solves == []

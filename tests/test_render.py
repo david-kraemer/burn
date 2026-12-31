@@ -443,10 +443,9 @@ def test_the_plain_frame_is_ascii(snapshot, call):
 
 
 def test_antigravity_sessions_take_their_own_colour(snapshot, call):
-    from burn.tui.dashboard import AGENT_STYLE
+    from burn.tui.dashboard import COLORS
 
-    assert AGENT_STYLE[Source.ANTIGRAVITY] not in {AGENT_STYLE[Source.CLAUDE],
-                                                   AGENT_STYLE[Source.CODEX]}
+    assert COLORS[Source.ANTIGRAVITY] not in {COLORS[Source.CLAUDE], COLORS[Source.CODEX]}
 
 
 def free_calls(call):

@@ -247,19 +247,20 @@ implementation detail. `import burn` does not load the
 terminal interface (see "Package layout").
 
 ```python
-import asyncio
 import burn
 
-doc = asyncio.run(burn.burn_latest(window=60))           # one document
+doc = burn.burn_latest(window=60)                    # one document
 
-async def watch():
-    async for doc in burn.burn_documents(window=60, interval=5):   # until you stop
-        ...
+for doc in burn.burn_documents(window=60, interval=5):   # until you stop
+    ...
 
 query = burn.Query(window=1440, project="burn", top=5)
-tools = asyncio.run(burn.burn_tools(query))              # one report
-pair = asyncio.run(burn.burn_session(["01a2cc27", "7f3e"], query))
+tools = burn.burn_tools(query)                       # one report
+pair = burn.burn_session(["01a2cc27", "7f3e"], query)
 ```
+
+Every function is synchronous. From an event loop, call it in a thread, such as
+with `asyncio.to_thread(burn.burn_latest)`.
 
 `burn.Query` says which data to report: `window` (minutes), `source`,
 `sessions` (IDs or prefixes), `project`, `needle` (a substring, as `/` in the
@@ -268,20 +269,21 @@ a report's lists may be; session rows are never cut).
 
 | Function | Returns |
 | --- | --- |
-| `async burn_latest(window=300, *, source=None, project=None, sessions=(), sort="weight", remote=True)` | One document. Waits up to ten seconds for quota data. |
-| `async burn_documents(window=300, *, interval=2.0, source=None, project=None, sessions=(), sort="weight", remote=True)` | An async generator of documents. Only the first waits for quota data. |
+| `burn_latest(window=300, *, source=None, project=None, sessions=(), sort="weight", remote=True)` | One document. Waits up to about ten seconds for quota data. |
+| `burn_documents(window=300, *, interval=2.0, source=None, project=None, sessions=(), sort="weight", remote=True)` | A generator of documents. Only the first waits for quota data. |
 | `burn_document(snapshot, query)` | The document for a `Snapshot` and `Query`. |
-| `async burn_tools(query=None)`, `burn_turns`, `burn_cost`, `burn_waste` | One report document, read from the transcripts. |
-| `async burn_session(targets, query=None)` | The report on the sessions with the given IDs or prefixes. |
-| `async burn_verify()` | The report on every closed Claude session. |
+| `burn_tools(query=None)`, `burn_turns`, `burn_cost`, `burn_waste` | One report document, read from the transcripts. |
+| `burn_session(targets, query=None)` | The report on the sessions with the given IDs or prefixes. |
+| `burn_verify()` | The report on every closed Claude session. |
 | `burn_tools_document(snapshot, query)`, `burn_turns_document`, `burn_cost_document`, `burn_waste_document` | The same reports from a `Snapshot` already read. |
 | `burn_session_document(snapshot, targets, query=None)` | The same, for sessions. |
 | `burn_verify_document(found, at)` | The same, from `Reconciliation` records. |
 | `burn_model_spec(model)` | A model's `ModelSpec`: context window and list price. None if it has no known price. |
 
-To build several reports from one read, sample once with
-`burn.Tailer(remote=False).sample(window)` and call the `_document` functions.
-The sample must reach back at least as far as the query's window.
+To build several reports from one read, take one snapshot with
+`burn.MemoryStore().sync(window).snapshot()` and call the `_document` functions.
+It must reach back at least as far as the query's window. Keep the store, and
+its next `sync` reads only what the transcripts have gained.
 
 ### Snapshot document
 
@@ -372,8 +374,16 @@ inside the function that draws, and never on a `--json` path. Code that both
 sides need belongs in the library. `tests/test_isolation.py` checks that
 `import burn` and `--json` load neither package.
 
+`burn/agents/` holds everything specific to one agent, in a module of its own.
+Its `Harness` says where its transcripts are and how to parse them, and gives
+the label and color of its meters. Its `Account` asks for its quota, once;
+`QuotaService` decides when to ask and keeps the answers. To add an agent, name
+it in `burn.model.Source`, write its module, and list it in
+`burn/agents/registry.py`.
+
 ## Requirements
 
+- macOS or Linux
 - Python 3.13 or later
 - `uv`
 - A terminal that supports the live view
