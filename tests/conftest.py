@@ -63,12 +63,13 @@ def free_rates(monkeypatch, tmp_path):
 def offline(monkeypatch, tmp_path):
     """Prevent tests from accessing the usage endpoint, ``agy``, or a quota cache.
 
-    Stub ``_reported`` and ``_ag_reported``, not ``_token`` or ``_spawned``.
-    Their tests stub the subprocess.
+    Stub each adapter's ``_reported``, not the token lookup or the subprocess.
+    Their tests stub what is below them.
     """
     from burn import quota
+    from burn.adapters import antigravity, claude
 
-    monkeypatch.setattr(quota, "_reported", lambda: quota.Response())
-    monkeypatch.setattr(quota, "_ag_reported", lambda: quota.Response())
-    monkeypatch.setattr(quota, "CACHE", tmp_path / "quota.json")
-    monkeypatch.setattr(quota, "AG_CACHE", tmp_path / "quota-ag.json")
+    monkeypatch.setattr(claude, "_reported", lambda *args: quota.Response())
+    monkeypatch.setattr(antigravity, "_reported", lambda *args: quota.Response())
+    monkeypatch.setattr(claude, "CACHE", tmp_path / "quota.json")
+    monkeypatch.setattr(antigravity, "AG_CACHE", tmp_path / "quota-ag.json")

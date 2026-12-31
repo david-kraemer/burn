@@ -18,15 +18,13 @@ terminal, or with --plain.
 from __future__ import annotations
 
 import argparse
-import asyncio
 import contextlib
 import json
 import os
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 
 from .api import (
-    SETTLE,
     burn_cost,
     burn_documents,
     burn_latest,
@@ -35,9 +33,9 @@ from .api import (
     burn_turns,
     burn_verify,
     burn_waste,
+    snapshot_read,
 )
-from .ingest import Tailer
-from .model import Source
+from .model import Snapshot, Source
 from .query import SORT_FIELDS, Query
 
 __all__ = []
@@ -54,10 +52,12 @@ def main(argv: list[str] | None = None) -> None:
     if problem := _conflict(args):
         spec.error(problem)
     try:
-        if args.json:
-            asyncio.run(_follow(args) if args.follow else _dump(args))
+        if args.follow:
+            _follow(args)
+        elif args.json:
+            _dump(args)
         else:
-            asyncio.run(_show(args))
+            _show(args)
     except KeyboardInterrupt:
         # cbreak mode leaves ISIG enabled, so Ctrl-C arrives as SIGINT, not
         # as keys.QUIT's "\x03" byte. Quit exactly as "q" would.
@@ -177,7 +177,7 @@ def _parser() -> argparse.ArgumentParser:
     return spec
 
 
-async def _show(args: argparse.Namespace) -> None:
+def _show(args: argparse.Namespace) -> None:
     """Draw the view on the terminal: the live screen until quit, or one report."""
     # Imported here so that --json, which draws nothing, never loads Rich.
     from .tui import View, console_monitor, render_report
@@ -192,19 +192,14 @@ async def _show(args: argparse.Namespace) -> None:
     plain = args.plain or not sys.stdout.isatty()
     # The live screen needs a terminal; piped, it prints one frame.
     if args.view == LIVE and not args.once and not plain:
-        await console_monitor(view, remote=not args.no_remote)
+        console_monitor(view, remote=not args.no_remote)
         return
-    # The live view shows quota meters. It is the only view that requests quota
-    # data.
-    remote = args.view == LIVE and not args.no_remote
-    # A one-shot view has no later frame. If remote quota is enabled, wait for
-    # the request.
-    settle = SETTLE if remote else 0.0
-    tailer = Tailer(remote=remote)
-    try:
-        snapshot = await tailer.sample(args.window, settle=settle)
-    finally:
-        tailer.close()
+    if args.view == "verify":
+        snapshot = Snapshot()  # It reads the closed sessions itself, and nothing else.
+    else:
+        # The live view shows quota meters. It is the only view that requests
+        # quota data, and with no later frame to show it in, waits for it.
+        snapshot = snapshot_read(args.window, remote=args.view == LIVE and not args.no_remote)
     render_report(args.view, snapshot, _query(args), view, args.target, plain=plain)
 
 
@@ -219,10 +214,10 @@ def _query(args: argparse.Namespace) -> Query:
     )
 
 
-async def _dump(args: argparse.Namespace) -> None:
+def _dump(args: argparse.Namespace) -> None:
     """Print the requested view as one JSON document."""
     query = _query(args)
-    chosen: dict[str, Callable[[], Awaitable[dict]]] = {
+    chosen: dict[str, Callable[[], dict]] = {
         LIVE: lambda: burn_latest(
             args.window,
             source=args.source,
@@ -237,18 +232,21 @@ async def _dump(args: argparse.Namespace) -> None:
         "waste": lambda: burn_waste(query),
         "verify": burn_verify,
     }
-    print(json.dumps(await chosen[args.view]()))
+    print(json.dumps(chosen[args.view]()))
 
 
-async def _follow(args: argparse.Namespace) -> None:
+def _follow(args: argparse.Namespace) -> None:
     """Print one compact JSON document per line, flushed, until stopped or the pipe closes."""
-    async for doc in burn_documents(
+    stream = burn_documents(
         args.window,
         interval=args.interval,
         source=args.source,
         project=args.project,
         sort=args.sort,
         remote=not args.no_remote,
-    ):
-        sys.stdout.write(json.dumps(doc, separators=(",", ":")) + "\n")
-        sys.stdout.flush()
+    )
+    # Closed here, not by the garbage collector: closing ends the quota polls.
+    with contextlib.closing(stream):
+        for doc in stream:
+            sys.stdout.write(json.dumps(doc, separators=(",", ":")) + "\n")
+            sys.stdout.flush()

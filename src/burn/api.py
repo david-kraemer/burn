@@ -5,29 +5,30 @@ Every document is made of dicts, lists, numbers and strings, the same shape
 
 The snapshot document holds quota and one row per session. A long-running
 consumer should iterate
-:func:`burn_documents`: it keeps one :class:`~burn.ingest.Tailer`, so each
+:func:`burn_documents`: it keeps one :class:`~burn.store.MemoryStore`, so each
 document reads only the bytes appended since the last one, and quota is
 requested no more often than the shared cache allows.
 
-    import asyncio
     import burn
 
-    print(asyncio.run(burn.burn_latest(window=60)))
+    print(burn.burn_latest(window=60))
 
-    async def watch():
-        async for doc in burn.burn_documents(window=60, interval=5):
-            ...
+    for doc in burn.burn_documents(window=60, interval=5):
+        ...
+
+Every function here is synchronous. To stay responsive while one runs, call it
+from a thread.
 
 The report documents each answer one question about a :class:`~burn.query.Query`:
 
     query = burn.Query(window=1440, project="burn")
-    asyncio.run(burn.burn_tools(query))
-    asyncio.run(burn.burn_session(["01a2cc27", "7f3e"]))
+    burn.burn_tools(query)
+    burn.burn_session(["01a2cc27", "7f3e"])
 
 ``burn_tools(query)`` reads the transcripts and returns the document;
 ``burn_tools_document(snapshot, query)`` builds it from a snapshot already
-read, so one :meth:`Tailer.sample <burn.ingest.Tailer.sample>` can serve
-several documents. The snapshot must reach back at least ``query.window``
+read, so one ``burn.MemoryStore().sync(window).snapshot()`` can serve several
+documents. The snapshot must reach back at least ``query.window``
 minutes. Reports never request quota.
 
 Each report document carries ``schema`` and ``at``, and a ``totals`` (for
@@ -58,19 +59,18 @@ Schema 2 replaced schema 1's ``quota``, ``quota_at``, ``quota_pending``,
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 
+from .adapters import QUOTA_ADAPTERS
 from .analysis import (
     Reconciliation,
     calls_sessions,
-    rates_ready,
     rates_solved,
+    rates_warm,
     transcripts_audit,
 )
-from .ingest import Tailer
 from .model import CACHE_TTL, Reading, Snapshot
 from .query import (
     Detail,
@@ -88,7 +88,8 @@ from .query import (
     snapshot_attribution,
     targets_sessions,
 )
-from .quota import AG_QUOTA_TIMEOUT, QUOTA_TIMEOUT
+from .quota import QuotaService
+from .store import MemoryStore, TranscriptStore
 
 __all__ = [
     "BURN_SCHEMA",
@@ -111,14 +112,15 @@ __all__ = [
 
 BURN_SCHEMA = 2
 
-# The longest any first sample waits for quota data: the slowest source's deadline.
-SETTLE = max(QUOTA_TIMEOUT, AG_QUOTA_TIMEOUT)
+# The longest any first sample waits for quota data, from when it is asked for:
+# the slowest account's deadline, and a moment for an answer cut off there to land.
+SETTLE = max(adapter.timeout for adapter in QUOTA_ADAPTERS) + 0.5
 
 
 # ------------------------------------------------------------------- snapshots
 
 
-async def burn_latest(
+def burn_latest(
     window: int = 300,
     *,
     source: str | None = None,
@@ -134,10 +136,10 @@ async def burn_latest(
     names the session field to order by, largest first.
     """
     query = Query(window=window, source=source, project=project, sessions=sessions, sort=sort)
-    return burn_document(await _sampled(window, remote=remote), query)
+    return burn_document(snapshot_read(window, remote=remote), query)
 
 
-async def burn_documents(
+def burn_documents(
     window: int = 300,
     *,
     interval: float = 2.0,
@@ -146,7 +148,7 @@ async def burn_documents(
     sessions: Sequence[str] = (),
     sort: str = "weight",
     remote: bool = True,
-) -> AsyncIterator[dict]:
+) -> Iterator[dict]:
     """A document every ``interval`` seconds, read incrementally, until the consumer stops.
 
     The first document waits for quota data as :func:`burn_latest` does. Later ones
@@ -154,18 +156,14 @@ async def burn_documents(
     in the first document sampled after it lands.
     """
     query = Query(window=window, source=source, project=project, sessions=sessions, sort=sort)
-    tailer = Tailer(remote=remote)
-    settle = SETTLE if remote else 0.0
-    try:
+    store, settle = MemoryStore(), SETTLE
+    with QuotaService(QUOTA_ADAPTERS, remote=remote) as quotas:
         while True:
             due = time.monotonic() + interval
-            snapshot = await tailer.sample(window, settle=settle)
-            await rates_ready()
+            snapshot = snapshot_sampled(store, quotas, window, settle=settle)
             settle = 0.0
             yield burn_document(snapshot, query)
-            await asyncio.sleep(max(0.0, due - time.monotonic()))
-    finally:
-        tailer.close()
+            time.sleep(max(0.0, due - time.monotonic()))
 
 
 def burn_document(snapshot: Snapshot, query: Query) -> dict:
@@ -185,36 +183,36 @@ def burn_document(snapshot: Snapshot, query: Query) -> dict:
 # --------------------------------------------------------------------- reports
 
 
-async def burn_tools(query: Query | None = None) -> dict:
+def burn_tools(query: Query | None = None) -> dict:
     """Read the transcripts and report context growth by tool."""
-    return await _reported(burn_tools_document, query)
+    return _reported(burn_tools_document, query)
 
 
-async def burn_turns(query: Query | None = None) -> dict:
+def burn_turns(query: Query | None = None) -> dict:
     """Read the transcripts and report the most expensive prompts."""
-    return await _reported(burn_turns_document, query)
+    return _reported(burn_turns_document, query)
 
 
-async def burn_session(targets: str | Sequence[str], query: Query | None = None) -> dict:
+def burn_session(targets: str | Sequence[str], query: Query | None = None) -> dict:
     """Read the transcripts and report the sessions with the given IDs or prefixes."""
     query = _targeted(targets, query)
-    return burn_session_document(await _sampled(query.window), query.sessions, query)
+    return burn_session_document(snapshot_read(query.window), query.sessions, query)
 
 
-async def burn_cost(query: Query | None = None) -> dict:
+def burn_cost(query: Query | None = None) -> dict:
     """Read the transcripts and report solved rates and spend by project."""
-    return await _reported(burn_cost_document, query)
+    return _reported(burn_cost_document, query)
 
 
-async def burn_waste(query: Query | None = None) -> dict:
+def burn_waste(query: Query | None = None) -> dict:
     """Read the transcripts and report cache re-creation."""
-    return await _reported(burn_waste_document, query)
+    return _reported(burn_waste_document, query)
 
 
-async def burn_verify() -> dict:
+def burn_verify() -> dict:
     """Read every closed Claude session and compare observed with billed tokens."""
     at = time.time()
-    return burn_verify_document(await asyncio.to_thread(transcripts_audit), at)
+    return burn_verify_document(transcripts_audit(), at)
 
 
 def burn_tools_document(snapshot: Snapshot, query: Query) -> dict:
@@ -329,26 +327,36 @@ def burn_verify_document(found: Iterable[Reconciliation], at: float) -> dict:
     }
 
 
+# ------------------------------------------------------------------- sampling
+
+
+def snapshot_read(window: int, *, remote: bool = False) -> Snapshot:
+    """One snapshot, for a caller that needs no second. ``remote`` waits for quota data."""
+    with QuotaService(QUOTA_ADAPTERS, remote=remote) as quotas:
+        return snapshot_sampled(MemoryStore(), quotas, window, settle=SETTLE)
+
+
+def snapshot_sampled(
+    store: TranscriptStore, quotas: QuotaService, window: int, *, settle: float = 0.0
+) -> Snapshot:
+    """Read what is new, with billing rates solved and quota data beside it.
+
+    The quota polls run while the transcripts are read and the rates solved.
+    Then wait for them only as long as is left of ``settle`` seconds.
+    """
+    deadline = time.monotonic() + settle
+    quotas.poll()
+    stored = store.sync(window)
+    rates_warm()
+    return stored.snapshot(quotas.poll(settle=max(0.0, deadline - time.monotonic())))
+
+
 # -------------------------------------------------------------------- internals
 
 
-async def _sampled(window: int, *, remote: bool = False) -> Snapshot:
-    """Read the transcripts once and solve the billing rates every document prices with.
-
-    With ``remote``, wait for quota data too.
-    """
-    tailer = Tailer(remote=remote)
-    try:
-        snapshot = await tailer.sample(window, settle=SETTLE if remote else 0.0)
-        await rates_ready()
-    finally:
-        tailer.close()
-    return snapshot
-
-
-async def _reported(build: Callable[[Snapshot, Query], dict], query: Query | None) -> dict:
+def _reported(build: Callable[[Snapshot, Query], dict], query: Query | None) -> dict:
     query = query or Query()
-    return build(await _sampled(query.window), query)
+    return build(snapshot_read(query.window), query)
 
 
 def _targeted(targets: str | Sequence[str], query: Query | None) -> Query:

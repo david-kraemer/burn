@@ -1,60 +1,35 @@
-"""Read account quota windows for Claude and Antigravity.
+"""Poll the accounts behind the agents, without waiting for them.
 
-Claude Code does not write quota records to transcript files. Its ``/usage``
-view gets quota data from an account endpoint. This module uses the same
-endpoint and OAuth token. Claude Code stores the token in the macOS login
-keychain, or in ``.credentials.json`` under its config directory. Read the
-token for each request. Do not refresh or replace the token.
-
-Antigravity reports its quota through its own CLI: ``agy usage --json`` and
-``agy -p /credits --output-format json``. Neither spends tokens.
-
-Both report percentages. Neither reports a token allowance. Each source has
-its own cache, claim and backoff; the engine that manages them is shared.
+:class:`QuotaService` polls every quota adapter in the background and keeps the
+newest reading of each. Below it is the engine the adapters share: one cache
+file per account carries the reading, the request interval, the claim to make
+the next request, and the backoff after a failure, across every burn process.
 """
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import dataclasses
-import http.client
 import json
 import os
 import pathlib
-import shutil
-import signal
-import ssl
-import subprocess
-import sys
 import time
-import urllib.error
-import urllib.request
-from collections.abc import Callable, Iterator
+import typing
+from collections.abc import Callable, Iterable
 
-from .model import Credits, Quota, Reading, Spend
-from .text import iso_epoch
+from .background import Stop, run_detached
+from .model import Credits, Quota, Reading, Source, Spend
 
-__all__ = []
+if typing.TYPE_CHECKING:
+    from .adapters.base import QuotaAdapter
 
-USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
-KEYCHAIN_SERVICE = "Claude Code-credentials"
-# Names a credentials file to use instead of Claude Code's own stores.
-CREDENTIALS_VARIABLE = "BURN_CLAUDE_CREDENTIALS"
-OAUTH_BETA = "oauth-2025-04-20"
-
-QUOTA_TIMEOUT = 4.0  # seconds; the live dashboard must not wait for the network
-
-# Each ``agy`` invocation boots an embedded server for a second or two. The two
-# invocations of one poll run together and share this deadline.
-AG_QUOTA_TIMEOUT = 10.0
-# How long to wait for a killed ``agy`` to release its output pipe.
-REAP_TIMEOUT = 1.0
+__all__ = ["QuotaService"]
 
 # Each ``burn --once`` starts a new process. An in-process interval would not
 # limit requests across processes. The cache shares the interval and provides
 # the window shape for the first frame.
-CACHE = pathlib.Path.home() / ".cache" / "burn" / "quota.json"
-AG_CACHE = CACHE.with_name("quota-ag.json")
+CACHE_DIR = pathlib.Path.home() / ".cache" / "burn"
 
 # Request interval. The cache carries it across processes. The lease stops
 # instances on the same interval from requesting together.
@@ -64,47 +39,91 @@ QUOTA_STALE = 900.0
 # Maximum delay after a failed request. Delays double from QUOTA_TTL up to it.
 MAX_BACKOFF = 900.0
 
-# Window names in shortest-first order. Put unknown names last.
+# How long close() lets stopped polls release their claims. A poll whose process
+# was killed needs a few milliseconds. One blocked in the network never makes
+# it; its claim expires instead.
+CLOSE_GRACE = 0.2
+
+# Window groups in shortest-first order. Put unknown groups last.
 ORDER = ("session", "weekly", "monthly")
 
-NAMES = {"session": "5h", "weekly_all": "week", "weekly_scoped": "week"}
 
-# Antigravity window keys, as (name, group).
-AG_WINDOWS = {"5h": ("5h", "session"), "weekly": ("week", "weekly")}
-# Antigravity group names, shortened to a scope. Unknown names are kept.
-AG_SCOPES = {"Gemini Models": "Gemini", "Claude and GPT models": "Claude/GPT"}
-# Drawn first: the only scope the TUI always shows.
-AG_PRIMARY = "Gemini"
+class QuotaService:
+    """The newest reading of every account, polled in the background.
 
-
-def quota_reading() -> Reading | None:
-    """Return cached or reported Claude quota data.
-
-    Return the last window shape if a request fails. Mark its values as
-    pending if the data is stale.
+    Call it from one thread. Each adapter has at most one poll running, on a
+    thread of its own.
     """
-    return _polled(CACHE, QUOTA_TIMEOUT, _reported, _claude_reading)
+
+    def __init__(self, adapters: Iterable[QuotaAdapter], *, remote: bool = True) -> None:
+        self._adapters = tuple(adapters)
+        self._remote = remote
+        self._stop = Stop()
+        self._readings: dict[Source, Reading] = {}
+        self._polling: dict[Source, concurrent.futures.Future[Reading | None]] = {}
+        self._polled: dict[Source, float] = {}
+
+    def __enter__(self) -> QuotaService:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def cached(self) -> dict[Source, Reading]:
+        """What any burn process last saved, at once: no request, no subprocess."""
+        found = ((adapter.source, adapter.cached()) for adapter in self._adapters)
+        return {source: reading for source, reading in found if reading is not None}
+
+    def poll(self, settle: float = 0.0) -> dict[Source, Reading]:
+        """Start the polls that are due and return the newest readings.
+
+        Wait up to ``settle`` seconds for running polls. One that is still out
+        then shows its cached reading, and a later call collects its answer.
+        """
+        if not self._remote:
+            return {}
+        self._collect()
+        self._start()
+        if settle > 0 and self._polling:
+            concurrent.futures.wait(self._polling.values(), timeout=settle)
+            self._collect()
+        order = (adapter.source for adapter in self._adapters)
+        return {source: self._readings[source] for source in order if source in self._readings}
+
+    def close(self) -> None:
+        """Stop polling. Kill what the polls started, and wait for no request."""
+        self._stop.set()
+        concurrent.futures.wait(self._polling.values(), timeout=CLOSE_GRACE)
+        self._polling.clear()
+
+    def _start(self) -> None:
+        """Start a poll of each account that is due, on its own schedule."""
+        now = time.time()
+        for adapter in self._adapters:
+            source = adapter.source
+            waited = now - self._polled.get(source, 0.0)
+            if self._stop.is_set() or source in self._polling or waited < QUOTA_TTL:
+                continue
+            if source not in self._readings and (cached := adapter.cached()) is not None:
+                # Set the meter height from the cached window shape before the
+                # first request. Add the values when the request completes.
+                self._readings[source] = cached
+            self._polled[source] = now
+            self._polling[source] = run_detached(lambda ask=adapter.poll: ask(self._stop))
+
+    def _collect(self) -> None:
+        """Keep the answers of completed polls."""
+        for source, poll in list(self._polling.items()):
+            if not poll.done():
+                continue
+            del self._polling[source]
+            # Keep the previous reading after a request failure. A failed
+            # request does not prove that quota data is unknown.
+            if poll.exception() is None and (taken := poll.result()) is not None:
+                self._readings[source] = taken
 
 
-def quota_shape() -> Reading | None:
-    """Return the cached Claude window shape without a network request."""
-    return _usable(_cached(CACHE)[0])
-
-
-def ag_reading() -> Reading | None:
-    """Return cached or reported Antigravity quota data.
-
-    Without ``agy`` on the PATH there is nothing to ask. That is not a failed
-    request: it sets no backoff.
-    """
-    if shutil.which("agy") is None:
-        return None
-    return _polled(AG_CACHE, AG_QUOTA_TIMEOUT, _ag_reported, _ag_reading)
-
-
-def ag_shape() -> Reading | None:
-    """Return the cached Antigravity window shape without running ``agy``."""
-    return _usable(_cached(AG_CACHE)[0])
+# --------------------------------------------------------------- shared engine
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -119,20 +138,24 @@ class Response:
     retry_after: float = 0.0
 
 
-# -------------------------------------------------------------------- internals
+def reading_cached(cache: pathlib.Path) -> Reading | None:
+    """Return the reading saved at ``cache``: pending if its values are stale."""
+    return _usable(_cached(cache)[0])
 
 
-def _polled(
+def reading_polled(
     cache: pathlib.Path,
     timeout: float,
     reported: Callable[[], Response],
     taken: Callable[[float, dict], Reading],
+    stop: Stop | None = None,
 ) -> Reading | None:
     """Return cached data, or request new data if it is due and unclaimed.
 
     ``reported`` makes one request. ``taken`` converts its payload to a
     reading. The cache at ``cache`` carries the interval, the claim and the
-    backoff across processes.
+    backoff across processes. A request that fails once ``stop`` is set was cut
+    short by burn itself, so it delays nobody.
     """
     stored, blocked, _ = _cached(cache)
     now = time.time()
@@ -146,10 +169,21 @@ def _polled(
         stored, blocked, backoff = _cached(cache)
         if not _due(stored, blocked, now):
             return _usable(stored)
+        answer = reported()
+        if answer.payload is None and stop is not None and stop.is_set():
+            return _usable(stored)
         # Save before the claim drops, so the next claimant reads this answer.
-        return _recorded(cache, reported(), taken, stored, backoff, now)
+        return _recorded(cache, answer, taken, stored, backoff, now)
     finally:
         _release(cache)
+
+
+def group_rank(group: str) -> int:
+    """Where a window group sorts, shortest first and unknown ones last."""
+    return ORDER.index(group) if group in ORDER else len(ORDER)
+
+
+# -------------------------------------------------------------------- internals
 
 
 def _due(stored: Reading | None, blocked: float, now: float) -> bool:
@@ -188,303 +222,12 @@ def _recorded(
     return reading
 
 
-def _claude_reading(now: float, payload: dict) -> Reading:
-    return Reading(at=now, windows=_windows(payload), spend=_spend(payload))
-
-
 def _backoff(last: float, asked: float) -> float:
     """Return the delay after a failure: double the last delay, at least QUOTA_TTL.
 
     A longer wait asked for by the server wins. MAX_BACKOFF caps both.
     """
     return min(max(asked, 2 * last, QUOTA_TTL), MAX_BACKOFF)
-
-
-def _reported() -> Response:
-    """Request quota data once. Return an empty response on failure.
-
-    The keychain read and the request share one deadline. Quitting cannot
-    cancel this work. The terminal waits for TIMEOUT, not for both timeouts.
-    """
-    deadline = time.monotonic() + QUOTA_TIMEOUT
-    if (bearer := _token()) is None:
-        return Response()
-    request = urllib.request.Request(
-        USAGE_URL,
-        headers={"Authorization": f"Bearer {bearer}", "anthropic-beta": OAUTH_BETA},
-    )
-    if (left := deadline - time.monotonic()) <= 0.0:
-        return Response()  # The keychain used the whole deadline.
-    try:
-        with urllib.request.urlopen(request, timeout=left, context=_trust()) as response:
-            # The endpoint must report an object. Any other JSON value fails.
-            return Response(payload=_answered(json.load(response)))
-    except urllib.error.HTTPError as refused:
-        # Several one-shot runs can exceed the endpoint limit. Respect the
-        # requested wait time.
-        return Response(retry_after=_patience(refused))
-    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ValueError, OSError):
-        return Response()
-
-
-def _answered(payload: object) -> dict | None:
-    """Return the reported object. Return None for any other JSON value."""
-    return payload if isinstance(payload, dict) else None
-
-
-def _patience(refused: urllib.error.HTTPError) -> float:
-    """Return the wait in seconds that a refusal asks for, or zero."""
-    try:
-        return max(float((refused.headers or {}).get("Retry-After") or 0.0), 0.0)
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def _token() -> str | None:
-    """Return the first unexpired OAuth token. Return None if there is none."""
-    return next(filter(None, map(_unexpired, _credentials())), None)
-
-
-def _credentials() -> Iterator[str]:
-    """Yield each stored credentials document, in lookup order.
-
-    1. The file named by BURN_CLAUDE_CREDENTIALS. If it is set, look nowhere
-       else: another store can hold another account, whose quota would be
-       reported as the named one's.
-    2. On macOS, the login keychain.
-    3. ``.credentials.json`` in CLAUDE_CONFIG_DIR, or in ``~/.claude``.
-       Claude Code uses it where there is no keychain.
-
-    Each store is read only if the ones before it gave no unexpired token.
-    """
-    if named := os.environ.get(CREDENTIALS_VARIABLE):
-        yield _file_credentials(pathlib.Path(named))
-        return
-    if sys.platform == "darwin":
-        yield _keychain_credentials()
-    home = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR") or pathlib.Path.home() / ".claude")
-    yield _file_credentials(home / ".credentials.json")
-
-
-def _file_credentials(path: pathlib.Path) -> str:
-    """Return a credentials file's text, or nothing if it cannot be read.
-
-    ``~`` stands for the home directory. An unknown ``~user`` is a RuntimeError.
-    """
-    try:
-        return path.expanduser().read_text(encoding="utf-8")
-    except (OSError, ValueError, RuntimeError):
-        return ""
-
-
-def _keychain_credentials() -> str:
-    """Return the keychain item's text, or nothing if it cannot be read."""
-    try:
-        found = subprocess.run(
-            ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
-            capture_output=True,
-            text=True,
-            timeout=QUOTA_TIMEOUT,
-            check=True,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return found.stdout
-
-
-def _unexpired(document: str) -> str | None:
-    """Return a credentials document's token. Return None if it is invalid or expired."""
-    try:
-        credentials = json.loads(document)["claudeAiOauth"]
-        token = credentials.get("accessToken")
-        # Python's JSON accepts NaN, which is never later than now.
-        current = credentials.get("expiresAt", 0) / 1000 > time.time()
-    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
-        return None
-    # Claude Code replaces expired tokens in its own store. Do not write tokens
-    # from burn.
-    return token if current and isinstance(token, str) and token else None
-
-
-def _trust() -> ssl.SSLContext | None:
-    """Return a TLS context that verifies certificates.
-
-    Use certifi if it is available. Otherwise, use the system trust store.
-    """
-    try:
-        import certifi
-    except ImportError:
-        return None
-    return ssl.create_default_context(cafile=certifi.where())
-
-
-def _windows(payload: dict) -> tuple[Quota, ...]:
-    """Convert reported limits to windows. Sort them by duration."""
-    found = [_quota(entry) for entry in payload.get("limits", ()) if isinstance(entry, dict)]
-    rank = {name: index for index, name in enumerate(ORDER)}
-    return tuple(sorted(found, key=lambda q: (rank.get(q.group, len(ORDER)), q.name)))
-
-
-def _quota(entry: dict) -> Quota:
-    """Convert one reported limit to a quota window."""
-    kind = str(entry.get("kind") or "?")
-    model = ((entry.get("scope") or {}).get("model") or {}).get("display_name")
-    return Quota(
-        name=NAMES.get(kind, kind),
-        group=str(entry.get("group") or kind.split("_")[0]),
-        used_percent=float(entry.get("percent") or 0.0),
-        resets_at=iso_epoch(entry.get("resets_at")),
-        scope=model,
-        active=bool(entry.get("is_active")),
-    )
-
-
-def _spend(payload: dict) -> Spend | None:
-    """Return extra-usage credits if they are enabled and valid."""
-    block = payload.get("spend")
-    if not isinstance(block, dict) or not block.get("enabled"):
-        return None
-    try:
-        return Spend(used=_money(block["used"]), cap=_money(block["limit"]))
-    except (KeyError, TypeError, ValueError):
-        return None
-
-
-def _money(amount: dict) -> float:
-    """Convert a minor currency value to a major currency value."""
-    return amount["amount_minor"] / 10 ** amount.get("exponent", 2)
-
-
-def _ag_reported() -> Response:
-    """Run ``agy usage`` and ``agy /credits`` together under one deadline.
-
-    The usage answer decides success. A failed credits answer only leaves the
-    credits unknown; it does not discard valid windows. A failed usage answer
-    kills the credits command at once rather than wait for an unused result.
-    """
-    deadline = time.monotonic() + AG_QUOTA_TIMEOUT
-    usage = _spawned(["agy", "usage", "--json"])
-    credits = _spawned(["agy", "-p", "/credits", "--output-format", "json"])
-    usage_data = _ag_data(_finished(usage, deadline), "usage")
-    if usage_data is None or _ag_windows(usage_data) is None:
-        if credits is not None:
-            _kill(credits)
-        return Response()
-    credits_data = _ag_data(_finished(credits, deadline), "credits")
-    return Response(payload={"usage": usage_data, "credits": credits_data})
-
-
-def _ag_reading(now: float, payload: dict) -> Reading:
-    return Reading(
-        at=now,
-        windows=_ag_windows(payload.get("usage") or {}) or (),
-        credits=_ag_credits(payload.get("credits")),
-    )
-
-
-def _spawned(command: list[str]) -> subprocess.Popen[bytes] | None:
-    """Start one ``agy`` command in its own process group. Return None if it cannot start.
-
-    The group lets a late command be killed with every process it started.
-    """
-    try:
-        return subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    except OSError:
-        return None
-
-
-def _finished(process: subprocess.Popen[bytes] | None, deadline: float) -> object:
-    """Wait for a started command until ``deadline``. Return its parsed JSON, or None.
-
-    Kill a command that misses the deadline, with its group: a child that
-    still holds the output pipe would otherwise keep the wait going.
-    """
-    if process is None:
-        return None
-    try:
-        out, _ = process.communicate(timeout=max(deadline - time.monotonic(), 0.0))
-    except subprocess.TimeoutExpired:
-        _kill(process)
-        return None
-    if process.returncode != 0:
-        return None
-    try:
-        return json.loads(out)
-    except ValueError:
-        return None
-
-
-def _kill(process: subprocess.Popen[bytes]) -> None:
-    """Kill a started command with its process group, and reap it."""
-    with contextlib.suppress(OSError):
-        os.killpg(process.pid, signal.SIGKILL)
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        process.communicate(timeout=REAP_TIMEOUT)
-
-
-def _ag_data(answer: object, command: str) -> dict | None:
-    """Return the ``data`` object of a successful ``agy`` answer to ``command``."""
-    if not isinstance(answer, dict) or answer.get("status") != "SUCCESS":
-        return None
-    block = answer.get("command")
-    if not isinstance(block, dict) or block.get("name", command) != command:
-        return None
-    data = block.get("data")
-    return data if isinstance(data, dict) else None
-
-
-def _ag_windows(data: dict) -> tuple[Quota, ...] | None:
-    """Convert Antigravity buckets to windows. Return None if there are no groups.
-
-    Keep every bucket. Sort the primary scope first, then by duration.
-    """
-    groups = data.get("groups")
-    if not isinstance(groups, list):
-        return None
-    found = [
-        window
-        for group in groups
-        if isinstance(group, dict)
-        for bucket in group.get("buckets") or ()
-        if isinstance(bucket, dict)
-        and (window := _ag_quota(bucket, str(group.get("name") or "?"))) is not None
-    ]
-    rank = {name: index for index, name in enumerate(ORDER)}
-    return tuple(
-        sorted(found, key=lambda q: (q.scope != AG_PRIMARY, rank.get(q.group, len(ORDER))))
-    )
-
-
-def _ag_quota(bucket: dict, group: str) -> Quota | None:
-    """Convert one bucket. Return None if it reports no remaining fraction."""
-    remaining = bucket.get("remaining_fraction")
-    if isinstance(remaining, bool) or not isinstance(remaining, int | float):
-        return None
-    window = str(bucket.get("window") or "?")
-    name, kind = AG_WINDOWS.get(window, (window, window))
-    return Quota(
-        name=name,
-        group=kind,
-        used_percent=max(0.0, min(100.0, (1.0 - remaining) * 100.0)),
-        resets_at=iso_epoch(bucket.get("reset_time")),
-        scope=AG_SCOPES.get(group, group),
-    )
-
-
-def _ag_credits(data: object) -> Credits | None:
-    """Return the AI-credit balance, or None if it is missing or not a number."""
-    if not isinstance(data, dict):
-        return None
-    remaining = data.get("remaining_credits")
-    if isinstance(remaining, bool) or not isinstance(remaining, int | float):
-        return None
-    return Credits(remaining=int(remaining))
 
 
 def _cached(cache: pathlib.Path) -> tuple[Reading | None, float, float]:

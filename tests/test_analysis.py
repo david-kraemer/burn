@@ -1,6 +1,5 @@
 """Attribution, quota blocks, cache waste, and the billing cache."""
 
-import asyncio
 import concurrent.futures
 import json
 import threading
@@ -280,18 +279,13 @@ def test_an_earlier_clock_never_replaces_newer_rates(monkeypatch):
     assert analysis._solved is held
 
 
-def test_ready_rates_cost_no_thread(monkeypatch):
-    solvers = []
-    monkeypatch.setattr(
-        analysis, "_cached_rates",
-        lambda: solvers.append(threading.current_thread()) or {"m": (2.0, 1)},
-    )
+def test_warm_rates_are_not_solved_again(monkeypatch):
+    solves = []
+    monkeypatch.setattr(analysis, "_cached_rates", lambda: solves.append(1) or {"m": (2.0, 1)})
     assert not analysis.rates_fresh()
-    asyncio.run(analysis.rates_ready())
-    assert len(solvers) == 1 and solvers[0] is not threading.main_thread()
+    analysis.rates_warm()
     assert analysis.rates_fresh()
-    monkeypatch.setattr(analysis.asyncio, "to_thread", lambda *a: pytest.fail("dispatched"))
-    asyncio.run(analysis.rates_ready())
+    assert analysis.rates_warm() is analysis.rates_warm() and solves == [1]
 
 
 # ------------------------------------------------------------------ subagents

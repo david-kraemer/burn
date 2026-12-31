@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import collections
 import dataclasses
 import itertools
@@ -13,7 +12,7 @@ import threading
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 
-from .ingest import CLAUDE_ROOT, claude_usage, transcript_records
+from .adapters.claude import CLAUDE_ROOT, claude_usage, transcript_records
 from .model import (
     BLOCK,
     CACHE_READ_WEIGHT,
@@ -221,15 +220,6 @@ def spend_projected(spent: float, elapsed: float, remaining: float) -> float:
 # ---------------------------------------------------------------------- billing
 
 
-async def rates_ready() -> None:
-    """Solve the current epoch's rates in a worker thread, if they are not solved yet.
-
-    Await this before drawing a snapshot from an event loop.
-    """
-    if not rates_fresh():
-        await asyncio.to_thread(rates_warm)
-
-
 def rates_fresh() -> bool:
     """Whether the current epoch's rates are solved."""
     return _solved is not None and _solved[0] >= _epoch()
@@ -238,8 +228,8 @@ def rates_fresh() -> bool:
 def rates_warm() -> Mapping[str, tuple[float, int]]:
     """Solve the current epoch's rates, unless they are solved already.
 
-    A stale disk cache costs a scan of every Claude transcript, so never call
-    this on an event loop: await :func:`rates_ready` there.
+    A stale disk cache costs a scan of every Claude transcript, so call this
+    before drawing, off any thread that must stay responsive.
     """
     global _solved
     with _SOLVING:
