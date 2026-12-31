@@ -63,7 +63,13 @@ import dataclasses
 import time
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 
-from .analysis import Reconciliation, calls_sessions, rates_solved, transcripts_audit
+from .analysis import (
+    Reconciliation,
+    calls_sessions,
+    rates_ready,
+    rates_solved,
+    transcripts_audit,
+)
 from .ingest import Tailer
 from .model import CACHE_TTL, Reading, Snapshot
 from .query import (
@@ -155,6 +161,7 @@ async def burn_documents(
         while True:
             due = time.monotonic() + interval
             snapshot = await tailer.sample(window, settle=settle)
+            await rates_ready()
             settle = 0.0
             yield burn_document(snapshot, query)
             await asyncio.sleep(max(0.0, due - time.monotonic()))
@@ -332,12 +339,17 @@ def burn_verify_document(found: Iterable[Reconciliation], at: float) -> dict:
 
 
 async def _sampled(window: int, *, remote: bool = False) -> Snapshot:
-    """Read the transcripts once. With ``remote``, wait for quota data too."""
+    """Read the transcripts once and solve the billing rates every document prices with.
+
+    With ``remote``, wait for quota data too.
+    """
     tailer = Tailer(remote=remote)
     try:
-        return await tailer.sample(window, settle=SETTLE if remote else 0.0)
+        snapshot = await tailer.sample(window, settle=SETTLE if remote else 0.0)
+        await rates_ready()
     finally:
         tailer.close()
+    return snapshot
 
 
 async def _reported(build: Callable[[Snapshot, Query], dict], query: Query | None) -> dict:

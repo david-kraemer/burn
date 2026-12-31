@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import dataclasses
-import functools
 import itertools
 import json
 import os
 import pathlib
+import threading
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 
@@ -31,6 +32,13 @@ __all__ = ["Reconciliation"]
 
 RATES_CACHE = pathlib.Path.home() / ".cache" / "burn" / "rates.json"
 RATES_TTL = 86400
+
+# Held while rates are solved: concurrent misses would each scan the whole tree
+# and share one scratch file.
+_SOLVING = threading.Lock()
+# The newest solved rates and their epoch. Replaced whole, only by rates_warm(),
+# so a reader without the lock never sees one half of a change.
+_solved: tuple[int, Mapping[str, tuple[float, int]]] | None = None
 
 # A recreated cache token costs 1.25 units. A cache read costs 0.1.
 IDLE_PREMIUM = CACHE_WRITE_WEIGHT - CACHE_READ_WEIGHT
@@ -213,9 +221,45 @@ def spend_projected(spent: float, elapsed: float, remaining: float) -> float:
 # ---------------------------------------------------------------------- billing
 
 
+async def rates_ready() -> None:
+    """Solve the current epoch's rates in a worker thread, if they are not solved yet.
+
+    Await this before drawing a snapshot from an event loop.
+    """
+    if not rates_fresh():
+        await asyncio.to_thread(rates_warm)
+
+
+def rates_fresh() -> bool:
+    """Whether the current epoch's rates are solved."""
+    return _solved is not None and _solved[0] >= _epoch()
+
+
+def rates_warm() -> Mapping[str, tuple[float, int]]:
+    """Solve the current epoch's rates, unless they are solved already.
+
+    A stale disk cache costs a scan of every Claude transcript, so never call
+    this on an event loop: await :func:`rates_ready` there.
+    """
+    global _solved
+    with _SOLVING:
+        # Read the clock under the lock. An epoch read while waiting for it
+        # could be older than the one just solved.
+        epoch = _epoch()
+        if _solved is None or epoch > _solved[0]:
+            _solved = (epoch, _solve_rates())
+        return _solved[1]
+
+
 def rates_solved() -> Mapping[str, tuple[float, int]]:
-    """Dollars per weighted megatoken per model, from closed sessions with no subagent traffic."""
-    return _rates_within(int(time.time() // RATES_TTL))
+    """Dollars per weighted megatoken per model, from closed sessions with no subagent traffic.
+
+    Return the newest rates solved, even if their epoch has ended. Only
+    :func:`rates_warm` starts a new epoch, so a frame drawn as the epoch turns
+    does not wait for the scan. The first call solves if nothing has yet.
+    """
+    held = _solved
+    return rates_warm() if held is None else held[1]
 
 
 def call_dollars(call: Call) -> float:
@@ -313,9 +357,13 @@ def _sessions_of(tooling: Iterable[Tooling]) -> dict[str, list[Tooling]]:
     return dict(grouped)
 
 
-@functools.cache
-def _rates_within(epoch: int) -> Mapping[str, tuple[float, int]]:
-    """Solve rates, memoised per TTL-wide epoch so a live dashboard still sees cache refreshes."""
+def _epoch() -> int:
+    """The current TTL-wide span of time. Rates are solved once in each."""
+    return int(time.time() // RATES_TTL)
+
+
+def _solve_rates() -> Mapping[str, tuple[float, int]]:
+    """Return the disk cache's rates if it is fresh. Otherwise scan every transcript."""
     if (cached := _cached_rates()) is not None:
         return cached
     pools: dict[str, list[float]] = collections.defaultdict(lambda: [0.0, 0.0, 0.0])

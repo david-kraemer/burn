@@ -2,8 +2,9 @@
 
 Claude Code does not write quota records to transcript files. Its ``/usage``
 view gets quota data from an account endpoint. This module uses the same
-endpoint and OAuth token. Claude Code stores the token in the login keychain.
-Read the token for each request. Do not refresh or replace the token.
+endpoint and OAuth token. Claude Code stores the token in the macOS login
+keychain, or in ``.credentials.json`` under its config directory. Read the
+token for each request. Do not refresh or replace the token.
 
 Antigravity reports its quota through its own CLI: ``agy usage --json`` and
 ``agy -p /credits --output-format json``. Neither spends tokens.
@@ -24,10 +25,11 @@ import shutil
 import signal
 import ssl
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 from .format import iso_epoch
 from .model import Credits, Quota, Reading, Spend
@@ -36,6 +38,8 @@ __all__ = []
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 KEYCHAIN_SERVICE = "Claude Code-credentials"
+# Names a credentials file to use instead of Claude Code's own stores.
+CREDENTIALS_VARIABLE = "BURN_CLAUDE_CREDENTIALS"
 OAUTH_BETA = "oauth-2025-04-20"
 
 QUOTA_TIMEOUT = 4.0  # seconds; the live dashboard must not wait for the network
@@ -237,7 +241,44 @@ def _patience(refused: urllib.error.HTTPError) -> float:
 
 
 def _token() -> str | None:
-    """Return the current OAuth token. Return None if it is unavailable or expired."""
+    """Return the first unexpired OAuth token. Return None if there is none."""
+    return next(filter(None, map(_unexpired, _credentials())), None)
+
+
+def _credentials() -> Iterator[str]:
+    """Yield each stored credentials document, in lookup order.
+
+    1. The file named by BURN_CLAUDE_CREDENTIALS. If it is set, look nowhere
+       else: another store can hold another account, whose quota would be
+       reported as the named one's.
+    2. On macOS, the login keychain.
+    3. ``.credentials.json`` in CLAUDE_CONFIG_DIR, or in ``~/.claude``.
+       Claude Code uses it where there is no keychain.
+
+    Each store is read only if the ones before it gave no unexpired token.
+    """
+    if named := os.environ.get(CREDENTIALS_VARIABLE):
+        yield _file_credentials(pathlib.Path(named))
+        return
+    if sys.platform == "darwin":
+        yield _keychain_credentials()
+    home = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR") or pathlib.Path.home() / ".claude")
+    yield _file_credentials(home / ".credentials.json")
+
+
+def _file_credentials(path: pathlib.Path) -> str:
+    """Return a credentials file's text, or nothing if it cannot be read.
+
+    ``~`` stands for the home directory. An unknown ``~user`` is a RuntimeError.
+    """
+    try:
+        return path.expanduser().read_text(encoding="utf-8")
+    except (OSError, ValueError, RuntimeError):
+        return ""
+
+
+def _keychain_credentials() -> str:
+    """Return the keychain item's text, or nothing if it cannot be read."""
     try:
         found = subprocess.run(
             ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
@@ -247,16 +288,22 @@ def _token() -> str | None:
             check=True,
         )
     except (OSError, subprocess.SubprocessError):
-        return None
+        return ""
+    return found.stdout
+
+
+def _unexpired(document: str) -> str | None:
+    """Return a credentials document's token. Return None if it is invalid or expired."""
     try:
-        credentials = json.loads(found.stdout)["claudeAiOauth"]
-    except (ValueError, KeyError, TypeError):
+        credentials = json.loads(document)["claudeAiOauth"]
+        token = credentials.get("accessToken")
+        # Python's JSON accepts NaN, which is never later than now.
+        current = credentials.get("expiresAt", 0) / 1000 > time.time()
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         return None
-    # Claude Code replaces expired tokens in the keychain. Do not write tokens
+    # Claude Code replaces expired tokens in its own store. Do not write tokens
     # from burn.
-    if credentials.get("expiresAt", 0) / 1000 <= time.time():
-        return None
-    return credentials.get("accessToken")
+    return token if current and isinstance(token, str) and token else None
 
 
 def _trust() -> ssl.SSLContext | None:

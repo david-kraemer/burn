@@ -7,10 +7,19 @@ It reads the JSONL transcript files these tools write. It does not
 instrument any of them.
 
 Claude Code does not save quota data in transcript files. `burn` gets this data
-from Anthropic. It uses the OAuth token in the Claude Code login keychain. This
-is the account data shown by `/usage`. Use `--no-remote` to read local files
-only. In this mode, the five-hour meter estimates weighted tokens. Use
-`--limit` to set the allowance for this estimate.
+from Anthropic, with Claude Code's own OAuth token. This is the account data
+shown by `/usage`. `burn` reads the token and never writes or refreshes it. It
+uses the first unexpired token from:
+
+1. The file named by `BURN_CLAUDE_CREDENTIALS`, in the format of
+   `.credentials.json`. If this is set, `burn` looks nowhere else.
+2. On macOS, the login keychain.
+3. `$CLAUDE_CONFIG_DIR/.credentials.json`, or `~/.claude/.credentials.json` if
+   `CLAUDE_CONFIG_DIR` is not set.
+
+Use `--no-remote` to read local files only. In this mode, the five-hour meter
+estimates weighted tokens. Use `--limit` to set the allowance for this
+estimate.
 
 Antigravity does not save quota data in its transcripts either. `burn` runs
 `agy usage --json` and `agy -p /credits --output-format json`, together, at

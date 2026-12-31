@@ -1,6 +1,10 @@
 """Attribution, quota blocks, cache waste, and the billing cache."""
 
+import asyncio
+import concurrent.futures
 import json
+import threading
+import time
 
 import pytest
 
@@ -186,6 +190,108 @@ def test_rates_are_solved_once_and_memoised(monkeypatch):
     assert analysis.rates_solved() == {"m": (2.0, 1)}
     assert analysis.rates_solved() == {"m": (2.0, 1)}
     assert len(calls) == 1
+
+
+def test_concurrent_misses_solve_rates_once(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        analysis, "_cached_rates", lambda: calls.append(1) or time.sleep(0.05) or {"m": (2.0, 1)}
+    )
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for solving in [pool.submit(analysis.rates_warm) for _ in range(8)]:
+            solving.result()
+    assert len(calls) == 1
+    assert analysis.rates_solved() == {"m": (2.0, 1)}
+
+
+def test_a_new_epoch_keeps_the_old_rates_until_warmed(monkeypatch):
+    """A frame drawn as the epoch turns must not wait for the scan."""
+    answers = [{"m": (1.0, 1)}, {"m": (2.0, 1)}]
+    monkeypatch.setattr(analysis, "_cached_rates", lambda: answers.pop(0))
+    analysis.rates_warm()
+    now = time.time()
+    monkeypatch.setattr(analysis.time, "time", lambda: now + analysis.RATES_TTL)
+    assert analysis.rates_solved() == {"m": (1.0, 1)}
+    analysis.rates_warm()
+    assert analysis.rates_solved() == {"m": (2.0, 1)}
+
+
+def test_rates_in_use_stay_readable_while_the_next_epoch_is_solved(monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(analysis, "_cached_rates", lambda: {"m": (1.0, 1)})
+    analysis.rates_warm()
+
+    def slow():
+        started.set()
+        release.wait(5)
+        return {"m": (2.0, 1)}
+
+    monkeypatch.setattr(analysis, "_cached_rates", slow)
+    now = time.time()
+    monkeypatch.setattr(analysis.time, "time", lambda: now + analysis.RATES_TTL)
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        solving = pool.submit(analysis.rates_warm)
+        assert started.wait(5)
+        during = analysis.rates_solved()
+        assert not solving.done(), "reading rates must not wait for the solve"
+        release.set()
+        solving.result()
+    assert during == {"m": (1.0, 1)}
+    assert analysis.rates_solved() == {"m": (2.0, 1)}
+
+
+def test_a_solve_that_waited_through_a_rollover_solves_the_new_epoch(monkeypatch):
+    """An epoch read before the lock would replace newer rates with older ones."""
+    monkeypatch.setattr(analysis, "_cached_rates", lambda: {"m": (1.0, 1)})
+    now = time.time()
+    reached = threading.Event()
+
+    class Lock:
+        """The real lock, reporting when a thread is about to wait for it."""
+
+        def __enter__(self):
+            reached.set()
+            lock.acquire()
+
+        def __exit__(self, *exc):
+            lock.release()
+
+    lock = threading.Lock()
+    monkeypatch.setattr(analysis, "_SOLVING", Lock())
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        with lock:
+            waiting = pool.submit(analysis.rates_warm)
+            assert reached.wait(5)
+            monkeypatch.setattr(analysis.time, "time", lambda: now + analysis.RATES_TTL)
+        waiting.result()
+    assert analysis._solved[0] == int((now + analysis.RATES_TTL) // analysis.RATES_TTL)
+
+
+def test_an_earlier_clock_never_replaces_newer_rates(monkeypatch):
+    answers = [{"m": (2.0, 1)}]
+    monkeypatch.setattr(analysis, "_cached_rates", lambda: answers.pop())
+    now = time.time()
+    monkeypatch.setattr(analysis.time, "time", lambda: now + analysis.RATES_TTL)
+    analysis.rates_warm()
+    held = analysis._solved
+    monkeypatch.setattr(analysis.time, "time", lambda: now)
+    assert analysis.rates_fresh()
+    assert analysis.rates_warm() == {"m": (2.0, 1)}
+    assert analysis._solved is held
+
+
+def test_ready_rates_cost_no_thread(monkeypatch):
+    solvers = []
+    monkeypatch.setattr(
+        analysis, "_cached_rates",
+        lambda: solvers.append(threading.current_thread()) or {"m": (2.0, 1)},
+    )
+    assert not analysis.rates_fresh()
+    asyncio.run(analysis.rates_ready())
+    assert len(solvers) == 1 and solvers[0] is not threading.main_thread()
+    assert analysis.rates_fresh()
+    monkeypatch.setattr(analysis.asyncio, "to_thread", lambda *a: pytest.fail("dispatched"))
+    asyncio.run(analysis.rates_ready())
 
 
 # ------------------------------------------------------------------ subagents

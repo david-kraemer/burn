@@ -92,11 +92,43 @@ def test_zero_cap_gives_zero_percent():
 # --------------------------------------------------------------------- token
 
 
+@pytest.fixture(autouse=True)
+def config(monkeypatch, tmp_path):
+    """Point Claude Code's config directory at an empty one, off the real token."""
+    monkeypatch.delenv("BURN_CLAUDE_CREDENTIALS", raising=False)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "config"))
+    return tmp_path / "config"
+
+
 def credentials(**fields):
     return json.dumps({"claudeAiOauth": {"accessToken": "sk-live", **fields}})
 
 
+def live(token):
+    return credentials(accessToken=token, expiresAt=(time.time() + 3600) * 1000)
+
+
+def expired(token):
+    return credentials(accessToken=token, expiresAt=(time.time() - 1) * 1000)
+
+
+def stored(directory, document):
+    """Write a credentials file as Claude Code names it."""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / ".credentials.json"
+    path.write_text(document)
+    return path
+
+
+def linux(monkeypatch):
+    monkeypatch.setattr(quota.sys, "platform", "linux")
+    monkeypatch.setattr(
+        quota.subprocess, "run", lambda *a, **k: pytest.fail("no keychain on Linux")
+    )
+
+
 def keychain(monkeypatch, stdout):
+    monkeypatch.setattr(quota.sys, "platform", "darwin")
     monkeypatch.setattr(
         quota.subprocess, "run",
         lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=stdout, stderr=""),
@@ -125,6 +157,122 @@ def test_missing_or_invalid_keychain_item_returns_none(monkeypatch):
 
     monkeypatch.setattr(quota.subprocess, "run", absent)
     assert quota._token() is None
+
+
+def test_linux_reads_the_credentials_file(monkeypatch, config):
+    linux(monkeypatch)
+    stored(config, live("sk-file"))
+    assert quota._token() == "sk-file"
+
+
+@pytest.mark.parametrize("unset", [None, ""])
+def test_the_file_is_in_the_home_directory_without_a_config_dir(monkeypatch, tmp_path, unset):
+    linux(monkeypatch)
+    if unset is None:
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+    else:
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", unset)
+    monkeypatch.setattr(quota.pathlib.Path, "home", lambda: tmp_path / "home")
+    stored(tmp_path / "home" / ".claude", live("sk-home"))
+    assert quota._token() == "sk-home"
+
+
+@pytest.mark.parametrize("variable, name", [
+    ("CLAUDE_CONFIG_DIR", "~/other"),
+    ("BURN_CLAUDE_CREDENTIALS", "~/other/.credentials.json"),
+])
+def test_a_tilde_in_either_variable_is_the_home_directory(monkeypatch, tmp_path, variable, name):
+    linux(monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv(variable, name)
+    stored(tmp_path / "other", live("sk-other"))
+    assert quota._token() == "sk-other"
+    monkeypatch.setenv(variable, "~no-such-user/x")
+    assert quota._token() is None
+
+
+def test_a_live_keychain_token_wins_over_the_file(monkeypatch, config):
+    keychain(monkeypatch, live("sk-keychain"))
+    stored(config, live("sk-file"))
+    assert quota._token() == "sk-keychain"
+
+
+@pytest.mark.parametrize("failure", [
+    FileNotFoundError("security"),
+    subprocess.CalledProcessError(44, "security"),
+    subprocess.TimeoutExpired("security", 4.0),
+])
+def test_a_failed_keychain_lookup_falls_through_to_the_file(monkeypatch, config, failure):
+    def fail(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(quota.sys, "platform", "darwin")
+    monkeypatch.setattr(quota.subprocess, "run", fail)
+    stored(config, live("sk-file"))
+    assert quota._token() == "sk-file"
+
+
+def test_an_unusable_keychain_item_falls_through_to_the_file(monkeypatch, config):
+    stored(config, live("sk-file"))
+    for document in ("not json", expired("sk-old")):
+        keychain(monkeypatch, document)
+        assert quota._token() == "sk-file"
+
+
+def test_the_named_file_wins_over_every_store(monkeypatch, tmp_path, config):
+    keychain(monkeypatch, live("sk-keychain"))
+    stored(config, live("sk-file"))
+    named = stored(tmp_path / "named", live("sk-named"))
+    monkeypatch.setenv("BURN_CLAUDE_CREDENTIALS", str(named))
+    assert quota._token() == "sk-named"
+
+
+def test_an_unusable_named_file_does_not_fall_through(monkeypatch, tmp_path, config):
+    """Another store may hold another account. Do not report its quota instead."""
+    keychain(monkeypatch, live("sk-keychain"))
+    stored(config, live("sk-file"))
+    monkeypatch.setenv("BURN_CLAUDE_CREDENTIALS", str(tmp_path / "missing.json"))
+    assert quota._token() is None
+    monkeypatch.setenv(
+        "BURN_CLAUDE_CREDENTIALS", str(stored(tmp_path / "named", expired("sk-old")))
+    )
+    assert quota._token() is None
+
+
+@pytest.mark.parametrize("document", [
+    "", "not json", "[]", "null", '"text"', "{}",
+    json.dumps({"claudeAiOauth": None}),
+    json.dumps({"claudeAiOauth": "text"}),
+    json.dumps({"claudeAiOauth": {"accessToken": "sk"}}),
+    json.dumps({"claudeAiOauth": {"accessToken": "sk", "expiresAt": None}}),
+    json.dumps({"claudeAiOauth": {"accessToken": "sk", "expiresAt": "soon"}}),
+    json.dumps({"claudeAiOauth": {"accessToken": "sk", "expiresAt": float("nan")}}),
+    json.dumps({"claudeAiOauth": {"accessToken": "sk", "expiresAt": 10**400}}),
+    *(json.dumps({"claudeAiOauth": {"accessToken": token, "expiresAt": 1e15}})
+      for token in (None, "", 7, True, ["sk"], {"sk": 1})),
+])
+def test_a_malformed_file_gives_no_token(monkeypatch, config, document):
+    linux(monkeypatch)
+    stored(config, document)
+    assert quota._token() is None
+
+
+def test_an_undecodable_missing_or_expired_file_gives_no_token(monkeypatch, config):
+    linux(monkeypatch)
+    assert quota._token() is None
+    path = stored(config, expired("sk-old"))
+    assert quota._token() is None
+    path.write_bytes(b"\xff\xfe\x00")
+    assert quota._token() is None
+
+
+def test_reading_a_token_leaves_the_file_untouched(monkeypatch, config):
+    linux(monkeypatch)
+    path = stored(config, expired("sk-old"))
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    quota._token()
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    assert list(config.iterdir()) == [path]
 
 
 def test_missing_token_skips_request(monkeypatch):

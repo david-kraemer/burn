@@ -47,6 +47,10 @@ TREES = (
 # Codex windows up to this length are short-term limits; longer ones are weekly.
 SESSION_MINUTES = 360
 
+# Tool calls one file may hold unanswered. An interrupted call never gets its
+# result; past this many, forget the oldest. Far above any real parallel batch.
+MAX_PENDING = 1024
+
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class Fragment:
@@ -74,7 +78,20 @@ class Carry:
     total: dict | None = None
     # Antigravity tool names awaiting results. Results carry no call id; they
     # follow their request in order, one per call.
-    queue: collections.deque[str] = dataclasses.field(default_factory=collections.deque)
+    queue: collections.deque[str] = dataclasses.field(
+        default_factory=lambda: collections.deque(maxlen=MAX_PENDING)
+    )
+
+    def expect(self, call_id: str | None, name: str | None) -> None:
+        """Hold a tool call until its result arrives. Drop the oldest past the cap.
+
+        Skip a malformed call: with no id or name, no result can match it.
+        """
+        if call_id is None or not name:
+            return
+        self.pending[call_id] = name
+        while len(self.pending) > MAX_PENDING:
+            del self.pending[next(iter(self.pending))]
 
 
 class Tailer:
@@ -83,8 +100,12 @@ class Tailer:
     def __init__(self, remote: bool = True) -> None:
         self._offsets: dict[pathlib.Path, int] = {}
         self._carry: dict[pathlib.Path, Carry] = {}
+        # When a sweep last returned each file. See _forget().
+        self._swept: dict[pathlib.Path, float] = {}
         self._calls: dict[str, Call] = {}
         self._tools: list[Tooling] = []
+        # Both of the above in time order, or None once either has changed.
+        self._ordered: tuple[tuple[Call, ...], tuple[Tooling, ...]] | None = None
         # Calls and tools older than this were forgotten; every later one is held.
         self._cutoff = 0.0
         self._limits: tuple[Quota, ...] = ()
@@ -109,7 +130,7 @@ class Tailer:
             self._rewind()
         horizon = now - span - 3600
         self._poll(now)
-        for path, offset, fragment in await asyncio.to_thread(self._read, horizon):
+        for path, offset, fragment in await asyncio.to_thread(self._read, now, horizon):
             self._offsets[path] = offset
             self._absorb(fragment)
         if settle and self._polling:
@@ -117,12 +138,8 @@ class Tailer:
             self._collect()
         # Retain double the window, so one widen ("+") needs no re-read.
         self._forget(now - span * 2)
-        return Snapshot(
-            at=now,
-            calls=tuple(sorted(self._calls.values(), key=lambda c: c.at)),
-            tools=tuple(sorted(self._tools, key=lambda t: t.at)),
-            quotas=self._quotas(now),
-        )
+        calls, tools = self._in_order()
+        return Snapshot(at=now, calls=calls, tools=tools, quotas=self._quotas(now))
 
     def close(self) -> None:
         """Cancel every active quota poll."""
@@ -168,9 +185,10 @@ class Tailer:
             if (taken := task.result()) is not None:
                 self._readings[source] = taken
 
-    def _read(self, horizon: float) -> list[tuple[pathlib.Path, int, Fragment]]:
+    def _read(self, now: float, horizon: float) -> list[tuple[pathlib.Path, int, Fragment]]:
         found = []
         for path, source in _transcripts(horizon):
+            self._swept[path] = now
             stored = self._offsets.get(path, 0)
             if _rewritten(path, stored):
                 # _tail() restarts from byte zero; drop the stale Carry so it
@@ -194,7 +212,18 @@ class Tailer:
             self._carry[path] = seed
         return self._carry[path]
 
+    def _in_order(self) -> tuple[tuple[Call, ...], tuple[Tooling, ...]]:
+        """Return held calls and tools by time. Sort only after a change."""
+        if self._ordered is None:
+            self._ordered = (
+                tuple(sorted(self._calls.values(), key=lambda c: c.at)),
+                tuple(sorted(self._tools, key=lambda t: t.at)),
+            )
+        return self._ordered
+
     def _absorb(self, fragment: Fragment) -> None:
+        if fragment.calls or fragment.fanout or fragment.tools:
+            self._ordered = None
         for tag, call in fragment.calls:
             known = self._calls.get(tag)
             self._calls[tag] = call if known is None else _merged(known, call)
@@ -206,8 +235,20 @@ class Tailer:
             self._limits, self._limits_at = fragment.limits, fragment.limits_at
 
     def _forget(self, cutoff: float) -> None:
-        self._calls = {tag: c for tag, c in self._calls.items() if c.at >= cutoff}
-        self._tools = [t for t in self._tools if t.at >= cutoff]
+        """Drop calls and tools older than ``cutoff``, and files idle since then.
+
+        A file last swept before the cutoff holds only records older than the
+        cutoff, whatever its mtime says. If it grows again it is read from the
+        start, and what was counted before is forgotten again, not counted twice.
+        """
+        calls = {tag: c for tag, c in self._calls.items() if c.at >= cutoff}
+        tools = [t for t in self._tools if t.at >= cutoff]
+        if len(calls) < len(self._calls) or len(tools) < len(self._tools):
+            self._calls, self._tools, self._ordered = calls, tools, None
+        for path in [path for path, at in self._swept.items() if at < cutoff]:
+            del self._swept[path]
+            self._offsets.pop(path, None)
+            self._carry.pop(path, None)
         self._cutoff = max(self._cutoff, cutoff)
 
     def _rewind(self) -> None:
@@ -217,8 +258,10 @@ class Tailer:
         """
         self._offsets.clear()
         self._carry.clear()
+        self._swept.clear()
         self._calls.clear()
         self._tools.clear()
+        self._ordered = None
         self._cutoff = 0.0
 
 
@@ -306,7 +349,7 @@ def _read_claude(records: Iterable[dict], carry: Carry) -> Fragment:
             calls[tag] = _merged(calls[tag], call) if tag in calls else call
         for block in _blocks(message):
             if block.get("type") == "tool_use":
-                carry.pending[block.get("id")] = block.get("name")
+                carry.expect(block.get("id"), block.get("name"))
                 if block.get("name") in FANOUT_TOOLS:
                     fanout.append(tag)
     return Fragment(calls=tuple(calls.items()), fanout=tuple(fanout), tools=tuple(tools))
@@ -384,7 +427,7 @@ def _codex_results(payload: dict, at: float, carry: Carry) -> Iterator[Tooling]:
     """Parse tool calls and outputs from one ``response_item`` record."""
     kind = payload.get("type")
     if kind in ("custom_tool_call", "function_call"):
-        carry.pending[payload.get("call_id")] = payload.get("name") or "?"
+        carry.expect(payload.get("call_id"), payload.get("name") or "?")
     elif kind in ("custom_tool_call_output", "function_call_output"):
         name = carry.pending.pop(payload.get("call_id"), None)
         if name:
