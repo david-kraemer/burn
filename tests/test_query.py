@@ -202,6 +202,12 @@ def test_detail_takes_context_from_the_main_thread(call):
     assert detail.usage.think == 5
 
 
+def test_a_rollup_weighs_one_hour_writes_as_its_calls_do(call):
+    calls = [call(usage=Usage(cache_write=100), cache_1h=100), call(usage=Usage(input=5))]
+    rollup = calls_rollup(calls)
+    assert rollup.weight == sum(m.weight for m in rollup.models) == 205
+
+
 def test_a_rollup_of_nothing_is_zero():
     rollup = calls_rollup([])
     assert (rollup.calls, rollup.weight, rollup.cache, rollup.models) == (0, 0.0, 0.0, ())

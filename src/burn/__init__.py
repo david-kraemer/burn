@@ -2,6 +2,7 @@
 
 from .analysis import *
 from .api import *
+from .catalog import *
 from .ingest import *
 from .model import *
 from .query import *

@@ -182,8 +182,8 @@ def calls_turns(calls: Iterable[Call]) -> list[Turn]:
         for (session, prompt), items in grouped.items()
     ]
     # "Most expensive" is dollars, not tokens: a heavily-used cheap model
-    # can outweigh a pricier one in tokens while costing less. Agents that
-    # record no cost tie at $0; rank those by weight.
+    # can outweigh a pricier one in tokens while costing less. Models with
+    # no known price tie at $0; rank those by weight.
     return sorted(turns, key=lambda t: (-t.cost, -t.weight))
 
 
@@ -250,7 +250,7 @@ def calls_rollup(calls: Sequence[Call]) -> Rollup:
         calls=len(calls),
         first=min((c.at for c in calls), default=None),
         last=max((c.at for c in calls), default=None),
-        weight=total.weight,
+        weight=sum(c.weight for c in calls),
         cost=sum(call_dollars(c) for c in calls),
         cache=100 * total.cache_read / max(total.prefix, 1),
         cache_write=total.cache_write,
@@ -303,7 +303,7 @@ def calls_spend(calls: Iterable[Call]) -> list[ProjectSpend]:
         )
         for (source, project), items in grouped.items()
     ]
-    # Agents that record no cost tie at $0; rank those by weight.
+    # Models with no known price tie at $0; rank those by weight.
     return sorted(spent, key=lambda s: (-s.cost, -s.weight))
 
 

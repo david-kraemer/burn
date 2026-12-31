@@ -178,9 +178,9 @@ def report_cost(snapshot: Snapshot, window: int) -> RenderableType:
     return Group(
         Text("Effective rates", style="bold"),
         Text(
-            "Rates use Claude cost-state records and observed weighted tokens.\n"
-            "Only sessions with matching totals are used. Neither Codex nor\n"
-            "Antigravity records cost; their rows show tokens only.",
+            "Rates are solved from Claude Code cost-state records, using only\n"
+            "sessions with matching totals. Other models, and all Codex and\n"
+            "Antigravity use, are estimated at list price; · means no known price.",
             style="dim",
         ),
         Text(""),

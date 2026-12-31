@@ -10,6 +10,19 @@ def test_weight_prices_each_token_class():
     assert Usage(output=100).weight == 500
 
 
+def test_a_call_weighs_one_hour_writes_at_their_own_price(call):
+    usage = Usage(input=10, cache_write=100, cache_read=50, output=2)
+    assert call(usage=usage, cache_5m=100).weight == usage.weight
+    assert call(usage=usage, cache_1h=100).weight == 10 + 200 + 5 + 10
+    assert call(usage=usage, cache_5m=60, cache_1h=40).weight == 10 + 75 + 80 + 5 + 10
+
+
+def test_a_malformed_one_hour_count_stays_between_zero_and_what_was_written(call):
+    assert call(usage=Usage(cache_write=100), cache_1h=-900).weight == 125
+    assert call(usage=Usage(cache_write=100), cache_1h=900).weight == 200
+    assert call(usage=Usage(input=10), cache_1h=900).weight == 10
+
+
 def test_prefix_is_everything_fed_in_and_excludes_output():
     usage = Usage(input=1, cache_write=2, cache_read=3, output=4)
     assert usage.prefix == 6

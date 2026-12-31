@@ -23,7 +23,8 @@ __all__ = [
 ]
 
 # Weights are relative to one input token; raw sums overstate cost.
-CACHE_WRITE_WEIGHT = 1.25
+CACHE_WRITE_WEIGHT = 1.25  # five-minute lifetime
+CACHE_1H_WRITE_WEIGHT = 2.0
 CACHE_READ_WEIGHT = 0.1
 OUTPUT_WEIGHT = 5.0
 
@@ -58,6 +59,7 @@ class Usage:
 
     @property
     def weight(self) -> float:
+        """Input-token equivalents, with every cache write at the five-minute price."""
         return (
             self.input
             + CACHE_WRITE_WEIGHT * self.cache_write
@@ -97,7 +99,8 @@ class Call:
 
     @property
     def weight(self) -> float:
-        return self.usage.weight
+        """Input-token equivalents, with one-hour cache writes at their own price."""
+        return usage_weight(self.usage, self.cache_1h)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -213,6 +216,16 @@ class Row:
     def key(self) -> str:
         """Row key: session id alone collides across a session's projects."""
         return f"{self.source}|{self.session}|{self.project}"
+
+
+def usage_weight(usage: Usage, cache_1h: int) -> float:
+    """Weigh usage of which ``cache_1h`` written tokens went to the one-hour cache.
+
+    ``cache_1h`` is part of ``usage.cache_write``, so a larger or negative value
+    is malformed.
+    """
+    long_write = max(0, min(cache_1h, usage.cache_write))
+    return usage.weight + (CACHE_1H_WRITE_WEIGHT - CACHE_WRITE_WEIGHT) * long_write
 
 
 def calls_compactions(calls: Iterable[Call]) -> int:
