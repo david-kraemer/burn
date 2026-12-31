@@ -449,11 +449,11 @@ def test_antigravity_sessions_take_their_own_colour(snapshot, call):
 
 
 def free_calls(call):
-    """Antigravity calls in two sessions: the lighter one first. Neither records cost."""
+    """Antigravity calls in two sessions: the lighter one first. Their model has no known price."""
     return [
-        call(at=900.0, session="light", source=Source.ANTIGRAVITY, model="gemini-4-neon",
+        call(at=900.0, session="light", source=Source.ANTIGRAVITY, model="unlisted",
              usage=Usage(output=10), prompt="light prompt"),
-        call(at=910.0, session="heavy", source=Source.ANTIGRAVITY, model="gemini-4-neon",
+        call(at=910.0, session="heavy", source=Source.ANTIGRAVITY, model="unlisted",
              usage=Usage(output=10_000), prompt="heavy prompt", fanout=True),
     ]
 
@@ -473,6 +473,16 @@ def test_free_session_shows_no_dollar_estimate(snapshot, call):
     frame = plain(views.report_session(snapshot(calls=free_calls(call)), "heavy"))
     (weighted,) = [line for line in frame.splitlines() if "weighted" in line]
     assert "$" not in weighted
+
+
+@pytest.mark.parametrize(("source", "model"), [
+    (Source.ANTIGRAVITY, "gemini-4-neon-high"), (Source.CODEX, "gpt-6.2-sol"),
+])
+def test_another_agents_session_shows_its_list_price(snapshot, call, source, model):
+    calls = [call(source=source, model=model, usage=Usage(input=1_000_000))]
+    price = {"gemini-4-neon-high": "$3.00", "gpt-6.2-sol": "$2.00"}[model]
+    assert price in plain(views.report_session(snapshot(calls=calls), "s1"))
+    assert price in plain(views.report_cost(snapshot(calls=calls), 300))
 
 
 def test_antigravity_fan_out_points_to_separate_sessions(snapshot, call):
