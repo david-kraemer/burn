@@ -3,6 +3,7 @@
 import http.server
 import json
 import os
+import pathlib
 import sys
 import threading
 import time
@@ -12,6 +13,7 @@ import urllib.request
 import pytest
 
 from burn.agents import AntigravityAccount, ClaudeAccount, QuotaUnavailable
+from burn.background import Cancelled
 from burn.model import Credits, Spend
 from burn.text import iso_epoch
 
@@ -177,6 +179,20 @@ def test_malformed_limits_yield_no_windows(claude):
     assert claude({"limits": ["nonsense", None]}).windows == ()
 
 
+@pytest.mark.parametrize("limits", [None, []])
+def test_no_limits_yield_no_windows(claude, limits):
+    assert claude({"limits": limits}).windows == ()
+
+
+@pytest.mark.parametrize("limits", [
+    5, [{"percent": "lots"}], [{"percent": [1]}], [{"percent": 1, "scope": "Fable"}],
+    [{"percent": 1, "scope": {"model": "Fable"}}],
+])
+def test_a_report_that_makes_no_sense_is_no_answer(claude, limits):
+    with pytest.raises(QuotaUnavailable):
+        claude({"limits": limits})
+
+
 def test_extra_usage_is_in_major_currency_units(claude):
     assert claude().spend == Spend(used=261.32, cap=750.0)
 
@@ -211,6 +227,7 @@ def test_any_refusal_says_how_long_to_wait(claude, endpoint, status, header, wai
     with pytest.raises(QuotaUnavailable) as refused:
         claude()
     assert refused.value.retry_after == wait
+    assert refused.value.__cause__.fp.closed, "the connection was left open"
 
 
 @pytest.mark.parametrize("body", ["not json", '["nonsense"]', '"nonsense"', "null", ""])
@@ -269,10 +286,35 @@ def assert_ends_when_cancelled(account):
     assert 0.25 < time.monotonic() - started < 1.5
 
 
-def test_a_request_already_cancelled_is_not_sent(claude, endpoint):
+@pytest.fixture
+def cancelled():
     cancel = threading.Event()
     cancel.set()
-    with pytest.raises(QuotaUnavailable):
+    return cancel
+
+
+@pytest.mark.parametrize("account", [ClaudeAccount(), AntigravityAccount()],
+                         ids=["claude", "antigravity"])
+def test_once_cancelled_no_command_is_run(agy, keychain, cancelled, monkeypatch, account):
+    keychain(credentials())
+    monkeypatch.setattr("subprocess.Popen", lambda *args, **kwargs: pytest.fail("started"))
+    with pytest.raises(Cancelled):
+        fetched(account, cancelled)
+
+
+def test_a_cancel_during_the_lookup_sends_no_request(endpoint, config, monkeypatch):
+    """The lookup may finish all the same, and find a token."""
+    cancel = threading.Event()
+    path = stored(config, credentials())
+    monkeypatch.setenv("BURN_CLAUDE_CREDENTIALS", str(path))
+    read_text = pathlib.Path.read_text
+
+    def interrupted(*args, **kwargs):
+        cancel.set()
+        return read_text(*args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", interrupted)
+    with pytest.raises(Cancelled):
         fetched(ClaudeAccount(), cancel)
     time.sleep(0.1)  # It would be sent from another thread.
     assert endpoint.tokens == []
@@ -507,6 +549,7 @@ def test_malformed_buckets_are_skipped(antigravity):
     {"status": "SUCCESS", "command": {"name": "credits", "data": {"groups": []}}},
     {"status": "SUCCESS", "command": {"name": "usage", "data": {}}},
     {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": "none"}}},
+    {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [{"buckets": 5}]}}},
 ])
 def test_without_usage_there_is_no_answer(agy, answer):
     (agy / "usage.json").write_text(json.dumps(answer))

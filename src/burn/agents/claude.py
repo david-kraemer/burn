@@ -27,7 +27,13 @@ from collections.abc import Iterable, Iterator
 
 import certifi
 
-from ..background import child_process, future_result, process_output, run_detached
+from ..background import (
+    Cancelled,
+    child_process,
+    future_result,
+    process_output,
+    run_detached,
+)
 from ..model import FANOUT_TOOLS, Call, Quota, Reading, Source, Spend, Tooling, Usage
 from ..text import id_short, iso_epoch
 from .base import (
@@ -58,14 +64,6 @@ CREDENTIALS_VARIABLE = "BURN_CLAUDE_CREDENTIALS"
 OAUTH_BETA = "oauth-2025-04-20"
 
 NAMES = {"session": "5h", "weekly_all": "week", "weekly_scoped": "week"}
-
-
-@dataclasses.dataclass(slots=True)
-class Carry:
-    """What one transcript's next record may refer back to."""
-
-    prompt: str = ""
-    pending: dict[str, str] = dataclasses.field(default_factory=dict)  # Tool names by call id.
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -133,13 +131,17 @@ class ClaudeAccount:
     source: typing.ClassVar[Source] = Source.CLAUDE
 
     def fetch(self, cancel: threading.Event) -> Reading:
+        if cancel.is_set():
+            raise Cancelled
         deadline = time.monotonic() + self.timeout
         documents = _credentials_documents(deadline, cancel)
         token = next(filter(None, map(_unexpired_token, documents)), None)
         if token is None:
             raise QuotaUnavailable("no unexpired token")
         left = deadline - time.monotonic()
-        if cancel.is_set() or left <= 0:
+        if cancel.is_set():
+            raise Cancelled
+        if left <= 0:
             raise QuotaUnavailable("the credentials lookup used all the time")
 
         request = urllib.request.Request(
@@ -148,8 +150,12 @@ class ClaudeAccount:
         trusted = ssl.create_default_context(cafile=certifi.where())
 
         def answer() -> object:
-            with urllib.request.urlopen(request, timeout=left, context=trusted) as response:
-                return json.load(response)
+            try:
+                with urllib.request.urlopen(request, timeout=left, context=trusted) as response:
+                    return json.load(response)
+            except urllib.error.HTTPError as refused:
+                refused.close()  # It is a response too, with a connection of its own.
+                raise
 
         try:
             # On a thread of its own: nothing can interrupt a blocked request,
@@ -159,9 +165,10 @@ class ClaudeAccount:
             raise QuotaUnavailable(str(refused), _retry_after(refused)) from refused
         except (OSError, http.client.HTTPException, ValueError) as error:
             raise QuotaUnavailable(str(error)) from error
-        if not isinstance(report, dict):
-            raise QuotaUnavailable("the answer is not an object")
-        return Reading(at=time.time(), windows=_windows(report), spend=_spend(report))
+        try:
+            return Reading(at=time.time(), windows=_windows(report), spend=_spend(report))
+        except (AttributeError, TypeError, ValueError) as error:
+            raise QuotaUnavailable("the answer makes no sense") from error
 
 
 def claude_usage(usage: dict) -> Usage:
@@ -184,6 +191,14 @@ def transcript_records(path: pathlib.Path) -> Iterator[dict]:
 
 
 # ------------------------------------------------------- internals: transcripts
+
+
+@dataclasses.dataclass(slots=True)
+class Carry:
+    """What one transcript's next record may refer back to."""
+
+    prompt: str = ""
+    pending: dict[str, str] = dataclasses.field(default_factory=dict)  # Tool names by call id.
 
 
 def _results(record: dict, message: dict, carry: Carry) -> Iterator[Tooling]:
@@ -279,7 +294,7 @@ def _retry_after(refused: urllib.error.HTTPError) -> float:
 def _windows(report: dict) -> tuple[Quota, ...]:
     """Convert reported limits to windows. Sort them by duration."""
     found = []
-    for limit in report.get("limits", ()):
+    for limit in report.get("limits") or ():
         if not isinstance(limit, dict):
             continue
         kind = str(limit.get("kind") or "?")

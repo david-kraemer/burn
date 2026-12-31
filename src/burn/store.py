@@ -27,6 +27,10 @@ class StoredData:
     # The newest quota data found inside the transcripts, by agent.
     inline_quotas: Mapping[Source, Reading] = types.MappingProxyType({})
 
+    def __post_init__(self) -> None:
+        frozen = types.MappingProxyType(dict(self.inline_quotas))
+        object.__setattr__(self, "inline_quotas", frozen)
+
     def snapshot(self, quotas: Mapping[Source, Reading] = types.MappingProxyType({})) -> Snapshot:
         """This data with the accounts' ``quotas`` beside it, in agent order."""
         known = {**quotas, **self.inline_quotas}
@@ -76,7 +80,7 @@ class MemoryStore:
         # Retain double the window, so one widen ("+") needs no re-read.
         self._forget(now - span * 2)
         calls, tools = self._in_order()
-        return StoredData(now, calls, tools, types.MappingProxyType(dict(self._inline)))
+        return StoredData(now, calls, tools, self._inline)
 
     def _in_order(self) -> tuple[tuple[Call, ...], tuple[Tooling, ...]]:
         """Return held calls and tools by time. Sort only after a change."""

@@ -55,9 +55,9 @@ class QuotaService:
         self._accounts = tuple(ACCOUNTS if accounts is None else accounts)
         self._remote = remote
         self._cancel = threading.Event()
-        self._requests: dict[Source, concurrent.futures.Future[Record]] = {}
-        # What this service's own requests led to. The disk normally has the
-        # same, but it may not be writable.
+        self._requests: dict[Source, concurrent.futures.Future[Record | None]] = {}
+        # What this service knows that is not on disk: an outcome it could not
+        # save, or that this machine lacks an account.
         self._held: dict[Source, Record] = {}
 
     def __enter__(self) -> QuotaService:
@@ -80,10 +80,14 @@ class QuotaService:
         if not self._remote:
             return {}
         self._collect()
+        if self._cancel.is_set():
+            return self.cached()
         for account in self._accounts:
-            due = time.time() >= self._record(account).due_at
-            if due and account.source not in self._requests and not self._cancel.is_set():
-                self._requests[account.source] = run_detached(lambda ask=account: self._ask(ask))
+            source, held = account.source, self._held.get(account.source)
+            if source not in self._requests and time.time() >= self._record(account).due_at:
+                self._requests[source] = run_detached(
+                    lambda account=account, held=held: self._ask(account, held)
+                )
         if settle > 0:
             concurrent.futures.wait(self._requests.values(), timeout=settle)
             self._collect()
@@ -95,37 +99,44 @@ class QuotaService:
         concurrent.futures.wait(self._requests.values(), timeout=CLOSE_GRACE)
 
     def _record(self, account: Account) -> Record:
-        """What decides an account's next request: this service's record or a later one."""
-        held = self._held.get(account.source, Record())
-        return max(held, Record.read(_record_path(account)), key=lambda record: record.due_at)
+        """What decides what to show for an account, and when to ask it next."""
+        return Record.read(_record_path(account)).merged(self._held.get(account.source))
 
     def _collect(self) -> None:
         """Take the outcome of every finished request."""
         for source in [source for source, request in self._requests.items() if request.done()]:
-            self._held[source] = self._requests.pop(source).result()
+            outcome = self._requests.pop(source).result()
+            if outcome is None:
+                self._held.pop(source, None)
+            else:
+                self._held[source] = outcome
 
-    def _ask(self, account: Account) -> Record:
-        """Ask an account, unless another process is asking or just has. Save the outcome."""
+    def _ask(self, account: Account, held: Record | None) -> Record | None:
+        """Ask an account, unless another process is asking or just has. Save the outcome.
+
+        ``held`` is what this service knew that is not on disk. Return the same
+        for afterwards: None once the outcome is saved.
+        """
         path = _record_path(account)
         with _claim(path.with_suffix(".lock")) as claimed:
-            record = Record.read(path)
+            record = Record.read(path).merged(held)
             if not claimed or self._cancel.is_set() or time.time() < record.due_at:
-                return record
+                return held
             try:
                 reading = account.fetch(self._cancel)
             except Exception as error:
                 if self._cancel.is_set():
-                    return record  # Cut short by burn itself, so it delays nobody.
+                    return held  # Cut short by burn itself, so it delays nobody.
                 refused = isinstance(error, QuotaUnavailable)
                 if not refused:
                     logger.warning("quota request to %s failed", account.source, exc_info=True)
                 record = record.failed(error.retry_after if refused else 0.0)
             else:
                 if reading is None:
-                    return record
+                    # Not on disk: once it is there, a new process finds it at once.
+                    return dataclasses.replace(record, retry_at=time.time() + QUOTA_TTL)
                 record = Record(reading)
-            record.save(path)
-            return record
+            return None if record.save(path) else record
 
 
 # -------------------------------------------------------------------- internals
@@ -143,6 +154,16 @@ class Record:
     def due_at(self) -> float:
         """When to ask next."""
         return max(self.retry_at, self.reading.at + QUOTA_TTL if self.reading else 0.0)
+
+    def merged(self, held: Record | None) -> Record:
+        """This record from disk, or the one ``held`` in memory if that says more.
+
+        The newer reading wins, however long the other would wait: some process
+        got an answer since. With the same reading, the longer wait wins.
+        """
+        if held is None:
+            return self
+        return max(self, held, key=lambda r: (r.reading.at if r.reading else 0.0, r.due_at))
 
     def shown(self) -> Reading | None:
         """The reading to draw: pending, once its values are too old to trust."""
@@ -174,8 +195,8 @@ class Record:
             reading = None  # No request has succeeded yet, or the format changed.
         return cls(reading, *waits)
 
-    def save(self, path: pathlib.Path) -> None:
-        """Replace the saved record in one step. It is a cache: failing to is no error."""
+    def save(self, path: pathlib.Path) -> bool:
+        """Replace the saved record in one step. Return whether that worked."""
         fields = {"at": None, "windows": []} if self.reading is None else {
             "at": self.reading.at,
             "windows": [dataclasses.asdict(window) for window in self.reading.windows],
@@ -186,7 +207,7 @@ class Record:
         try:
             descriptor, scratch = tempfile.mkstemp(dir=path.parent, prefix=path.stem)
         except OSError:
-            return
+            return False
         try:
             with os.fdopen(descriptor, "w") as handle:
                 json.dump({**fields, **waits}, handle)
@@ -194,6 +215,8 @@ class Record:
         except OSError:
             with contextlib.suppress(OSError):
                 os.unlink(scratch)
+            return False
+        return True
 
 
 def _record_path(account: Account) -> pathlib.Path:

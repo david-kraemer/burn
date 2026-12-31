@@ -167,11 +167,11 @@ def test_a_reading_is_due_by_its_age_not_by_when_this_process_first_saw_it():
 
 
 def test_another_process_answer_shows_at_the_next_poll():
-    with QuotaService([Account()]) as quotas:
+    refusal = QuotaUnavailable("slow down", retry_after=600.0)  # Longer than a reading lasts.
+    with QuotaService([Account(refusal)]) as quotas:
         assert quotas.poll(settle=5.0) == {}
         (quota.CACHE_DIR / "quota-cc.json").unlink()
         polled(Account(reading(6.0)))
-        aged(-1000)  # Later than this service's own delay.
         assert used(quotas.poll()) == 6.0
 
 
@@ -196,14 +196,86 @@ def test_a_corrupt_record_is_asked_for_again(text):
     assert used(polled(Account(reading(1.0)))) == 1.0
 
 
-def test_an_unwritable_cache_loses_neither_the_reading_nor_the_interval(monkeypatch, tmp_path):
+@pytest.fixture
+def clock(monkeypatch):
+    """Move the time forward by some seconds."""
+    passed, now = [], time.time
+    monkeypatch.setattr(time, "time", lambda: now() + sum(passed))
+    return passed.append
+
+
+@pytest.fixture
+def unwritable(monkeypatch, tmp_path):
     blocked = tmp_path / "blocked"
     blocked.write_text("this is a file, not the cache directory")
     monkeypatch.setattr(quota, "CACHE_DIR", blocked)
+
+
+def test_an_unwritable_cache_loses_neither_the_reading_nor_the_interval(unwritable):
     account = Account(reading(1.0), reading(2.0))
     with QuotaService([account]) as quotas:
         assert [used(quotas.poll(settle=5.0)) for _ in range(3)] == [1.0] * 3
     assert account.asked == 1, "every frame would ask"
+
+
+def test_failures_with_an_unwritable_cache_keep_the_reading_and_double_the_delay(
+    unwritable, clock
+):
+    account = Account(reading(7.0))
+    with QuotaService([account]) as quotas:
+        assert used(quotas.poll(settle=5.0)) == 7.0
+        for asked, wait in enumerate((120, 120, 240, 480, 900, 900), start=2):
+            clock(wait - 10)
+            assert used(quotas.poll(settle=5.0)) == 7.0
+            assert account.asked == asked - 1, f"asked before {wait} seconds had passed"
+            clock(11)
+            assert used(quotas.poll(settle=5.0)) == 7.0
+            assert account.asked == asked
+
+
+def test_cancelling_with_an_unwritable_cache_keeps_the_reading(unwritable, clock):
+    asked = threading.Event()
+
+    def blocked(cancel):
+        asked.set()
+        cancel.wait(5)
+        raise QuotaUnavailable("cancelled")
+
+    quotas = QuotaService([Account(reading(7.0), blocked)])
+    quotas.poll(settle=5.0)
+    clock(quota.QUOTA_TTL)
+    quotas.poll()
+    assert asked.wait(5)
+    quotas.close()
+    assert used(quotas.poll()) == 7.0
+
+
+def test_a_newer_reading_on_disk_beats_a_longer_delay_in_memory(
+    unwritable, clock, monkeypatch, tmp_path
+):
+    """This service could not save its failure. Another one succeeded since."""
+    account = Account(reading(1.0), QuotaUnavailable("slow down", retry_after=800.0))
+    with QuotaService([account]) as quotas:
+        quotas.poll(settle=5.0)
+        clock(quota.QUOTA_TTL)
+        assert used(quotas.poll(settle=5.0)) == 1.0
+        clock(5)
+        monkeypatch.setattr(quota, "CACHE_DIR", tmp_path / "writable")
+        polled(Account(reading(6.0)))
+        assert used(quotas.poll()) == 6.0
+
+
+def test_what_is_saved_is_not_also_held_in_memory(unwritable, clock, monkeypatch, tmp_path):
+    """Once the cache can be written, deleting it forgets everything."""
+    account = Account(reading(1.0), QuotaUnavailable("no"), reading(2.0))
+    with QuotaService([account]) as quotas:
+        quotas.poll(settle=5.0)  # Held, for want of a cache.
+        monkeypatch.setattr(quota, "CACHE_DIR", tmp_path / "writable")
+        clock(quota.QUOTA_TTL)
+        assert used(quotas.poll(settle=5.0)) == 1.0
+        (quota.CACHE_DIR / "quota-cc.json").unlink()
+        assert quotas.cached() == {}
+        assert used(quotas.poll(settle=5.0)) == 2.0, "the delay is forgotten too"
 
 
 def test_accounts_keep_separate_records():
@@ -283,9 +355,36 @@ def test_an_expected_failure_is_not_logged(caplog):
     assert caplog.text == ""
 
 
-def test_an_account_this_machine_lacks_sets_no_delay():
-    assert polled(Account(lambda cancel: None)) == {}
+def absent(cancel):
+    """The answer of an account that this machine does not have."""
+
+
+def test_an_account_this_machine_lacks_delays_this_service_only(clock):
+    account = Account(absent, absent, reading(1.0))
+    with QuotaService([account]) as quotas:
+        for _ in range(3):
+            assert quotas.poll(settle=5.0) == {}
+        assert account.asked == 1, "every frame would look for it"
+        clock(quota.QUOTA_TTL)
+        quotas.poll(settle=5.0)
+        assert account.asked == 2
     assert not (quota.CACHE_DIR / "quota-cc.json").exists()
+    assert used(polled(account)) == 1.0, "a new process asks at once"
+
+
+def test_an_account_removed_after_a_reading_is_not_looked_for_every_frame(clock):
+    """Its old reading stays on disk, and stays overdue."""
+    polled(Account(reading(1.0)))
+    clock(quota.QUOTA_TTL)
+    account = Account(*[absent] * 5)
+    with QuotaService([account]) as quotas:
+        for _ in range(3):
+            assert used(quotas.poll(settle=5.0)) == 1.0
+        assert account.asked == 1
+        clock(5)
+        (quota.CACHE_DIR / "quota-cc.json").unlink()
+        polled(Account(reading(6.0)))
+        assert used(quotas.poll()) == 6.0, "another process found it"
 
 
 # ---------------------------------------------------------- one asker at a time
@@ -331,8 +430,9 @@ def test_a_request_overtaken_by_another_process_is_not_made(held_back):
     other.poll()
     first, second = held_back
     second()
-    assert first().reading.windows[0].used_percent == 1.0
+    first()
     assert account.asked == 0
+    assert used(quotas.cached()) == 1.0
 
 
 def test_a_request_overtaken_by_the_close_is_not_made(held_back, monkeypatch):
@@ -418,12 +518,16 @@ def test_closing_cancels_a_request_and_delays_nobody():
 
 
 def test_closing_does_not_wait_for_an_account_that_ignores_it():
-    release = threading.Event()
-    quotas = QuotaService([Account(lambda cancel: release.wait(30))])
+    asked, release = threading.Event(), threading.Event()
+    quotas = QuotaService([Account(lambda cancel: asked.set() or release.wait(30))])
     quotas.poll()
+    assert asked.wait(5)
     started = time.monotonic()
     quotas.close()
     assert time.monotonic() - started < quota.CLOSE_GRACE + 1
+    started = time.monotonic()
+    quotas.poll(settle=5.0)
+    assert time.monotonic() - started < 1, "nor does a later poll"
     release.set()
 
 

@@ -20,20 +20,6 @@ CODEX_ROOT = pathlib.Path.home() / ".codex" / "sessions"
 SESSION_MINUTES = 360
 
 
-@dataclasses.dataclass(slots=True)
-class Carry:
-    """What one rollout's next record may refer back to."""
-
-    session: str = "?"
-    project: str = "?"
-    model: str = "?"
-    prompt: str = ""
-    pending: dict[str, str] = dataclasses.field(default_factory=dict)  # Tool names by call id.
-    # The running total at the last token_count event. Codex repeats the event
-    # with an unchanged total; only a change is a new request.
-    total: dict | None = None
-
-
 @dataclasses.dataclass(frozen=True, slots=True)
 class CodexHarness:
     """Codex's rollout files."""
@@ -85,6 +71,20 @@ class CodexHarness:
 
 
 # -------------------------------------------------------------------- internals
+
+
+@dataclasses.dataclass(slots=True)
+class Carry:
+    """What one rollout's next record may refer back to."""
+
+    session: str = "?"
+    project: str = "?"
+    model: str = "?"
+    prompt: str = ""
+    pending: dict[str, str] = dataclasses.field(default_factory=dict)  # Tool names by call id.
+    # The running total at the last token_count event. Codex repeats the event
+    # with an unchanged total; only a change is a new request.
+    total: dict | None = None
 
 
 def _results(payload: dict, at: float, carry: Carry) -> Iterator[Tooling]:

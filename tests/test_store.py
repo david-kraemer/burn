@@ -315,6 +315,15 @@ def test_the_newest_codex_limits_win_whatever_order_files_are_read_in(tmp_path):
     assert store.sync(60).inline_quotas[Source.CODEX].windows[0].used_percent == 9.0
 
 
+def test_stored_data_cannot_be_changed():
+    given = {Source.CODEX: Reading(at=1.0)}
+    stored = StoredData(at=5.0, inline_quotas=given)
+    given.clear()
+    assert list(stored.inline_quotas) == [Source.CODEX]
+    with pytest.raises(TypeError):
+        stored.inline_quotas[Source.CLAUDE] = Reading(at=2.0)
+
+
 def test_a_snapshot_lists_quotas_in_agent_order():
     inline, account = Reading(at=1.0, windows=(Quota("5h", "session", 1.0),)), Reading(at=2.0)
     stored = StoredData(at=5.0, inline_quotas={Source.CODEX: inline})

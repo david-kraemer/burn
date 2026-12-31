@@ -17,7 +17,7 @@ import time
 import typing
 from collections.abc import Iterable, Iterator
 
-from ..background import child_process, process_output
+from ..background import Cancelled, child_process, process_output
 from ..model import FANOUT_TOOLS, Call, Credits, Quota, Reading, Source, Tooling, Usage
 from ..text import id_short, iso_epoch
 from .base import (
@@ -43,19 +43,6 @@ WINDOWS = {"5h": ("5h", "session"), "weekly": ("week", "weekly")}
 SCOPES = {"Gemini Models": "Gemini", "Claude and GPT models": "Claude/GPT"}
 # Sorted first: the only scope the screen always shows.
 AG_PRIMARY = "Gemini"
-
-
-@dataclasses.dataclass(slots=True)
-class Carry:
-    """What one transcript's next step may refer back to."""
-
-    session: str = "?"
-    prompt: str = ""
-    # Tool names awaiting results. Results carry no call id; they follow their
-    # request in order, one per call.
-    queue: collections.deque[str] = dataclasses.field(
-        default_factory=lambda: collections.deque(maxlen=MAX_PENDING)
-    )
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -140,6 +127,8 @@ class AntigravityAccount:
         """
         if shutil.which("agy") is None:
             return None
+        if cancel.is_set():
+            raise Cancelled
         deadline = time.monotonic() + self.timeout
         try:
             with (
@@ -160,6 +149,19 @@ class AntigravityAccount:
 # ------------------------------------------------------- internals: transcripts
 
 
+@dataclasses.dataclass(slots=True)
+class Carry:
+    """What one transcript's next step may refer back to."""
+
+    session: str = "?"
+    prompt: str = ""
+    # Tool names awaiting results. Results carry no call id; they follow their
+    # request in order, one per call.
+    queue: collections.deque[str] = dataclasses.field(
+        default_factory=lambda: collections.deque(maxlen=MAX_PENDING)
+    )
+
+
 def _prompt(content: str) -> str:
     """Return the user's text from an Antigravity input, without its wrapper."""
     opening, closing = "<USER_REQUEST>", "</USER_REQUEST>"
@@ -170,8 +172,8 @@ def _prompt(content: str) -> str:
 
 # ------------------------------------------------------------- internals: quota
 
-# How a command can fail to give an answer. ValueError: the answer makes no sense.
-FAILURES = (OSError, subprocess.SubprocessError, ValueError)
+# How a command can fail to give an answer. The last two: the answer makes no sense.
+FAILURES = (OSError, subprocess.SubprocessError, TypeError, ValueError)
 
 
 def _answer(command: str, output: bytes) -> dict:
