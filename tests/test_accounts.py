@@ -296,6 +296,16 @@ def test_gemini_windows_come_first_then_by_duration(agy):
     assert (unused.used_percent, unused.resets_at) == (0.0, None)
 
 
+def test_malformed_groups_and_buckets_are_skipped(agy):
+    answer = json.loads(grouped(
+        "Gemini Models", "junk", {"window": "5h", "remaining_fraction": True},
+        {"window": "5h", "remaining_fraction": 0.5},
+    ))
+    answer["command"]["data"]["groups"].append("junk")
+    (agy / "usage.json").write_text(json.dumps(answer))
+    assert [w.used_percent for w in AntigravityAccount().fetch().windows] == [50.0]
+
+
 def test_unknown_names_are_kept_and_percentages_clamped(agy):
     (agy / "usage.json").write_text(grouped(
         "Future Models", {"window": "daily", "remaining_fraction": -0.2}, {"window": "5h"},
@@ -318,7 +328,10 @@ def test_without_usage_there_is_no_answer(agy, monkeypatch, answer):
     assert time.monotonic() - started < 3, "credits were awaited after usage failed"
 
 
-@pytest.mark.parametrize("answer", ["", '{"status": "SUCCESS", "command": {"data": null}}'])
+@pytest.mark.parametrize("answer", [
+    "", '{"status": "SUCCESS", "command": {"data": null}}',
+    '{"status": "SUCCESS", "command": {"data": {"remaining_credits": true}}}',
+])
 def test_without_credits_only_the_balance_is_unknown(agy, answer):
     (agy / "credits.json").write_text(answer)
     taken = AntigravityAccount().fetch()
@@ -332,6 +345,27 @@ def test_both_commands_run_together_under_one_deadline(agy, monkeypatch):
     taken = AntigravityAccount(timeout=0.9).fetch()
     assert time.monotonic() - started < 1.3
     assert len(taken.windows) == 4 and taken.credits is None
+
+
+def test_a_late_agy_is_killed_with_the_server_it_started(agy):
+    script(agy / "bin" / "agy", 'sleep 30 & echo $! >> "$AGY_DIR/servers"; wait')
+    with pytest.raises(QuotaUnavailable):
+        AntigravityAccount(timeout=0.5).fetch()
+    servers = [int(pid) for pid in (agy / "servers").read_text().split()]
+    assert len(servers) == 2
+    deadline = time.monotonic() + 5
+    for server in servers:
+        with pytest.raises(ProcessLookupError):
+            while time.monotonic() < deadline:
+                os.kill(server, 0)
+                time.sleep(0.01)
+
+
+def test_an_agy_that_cannot_start_is_no_answer(agy, monkeypatch):
+    monkeypatch.setenv("PATH", str(agy / "bin"))  # Or the search goes on to a real one.
+    (agy / "bin" / "agy").write_text("#!/no/such/shell")
+    with pytest.raises(QuotaUnavailable):
+        AntigravityAccount().fetch()
 
 
 def test_without_agy_there_is_no_account(monkeypatch, tmp_path):

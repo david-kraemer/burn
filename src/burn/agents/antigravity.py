@@ -7,10 +7,13 @@ balance. Neither spends tokens.
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import json
+import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import time
 import typing
@@ -132,13 +135,13 @@ class AntigravityAccount:
         ):
             groups = _data(usage, deadline).get("groups")
             if not isinstance(groups, list):
-                credits.kill()
+                _kill(credits)
                 raise QuotaUnavailable("agy usage gave no answer")
             remaining = _data(credits, deadline).get("remaining_credits")
         return Reading(
             at=time.time(),
             windows=_windows(groups),
-            credits=Credits(int(remaining)) if isinstance(remaining, int | float) else None,
+            credits=Credits(int(remaining)) if _is_number(remaining) else None,
         )
 
 
@@ -170,9 +173,23 @@ def _prompt(content: str) -> str:
 
 
 def _started(*command: str) -> subprocess.Popen[bytes]:
-    return subprocess.Popen(
-        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-    )
+    """Start a command in a process group of its own, so that all of it can be killed."""
+    try:
+        return subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as error:
+        raise QuotaUnavailable(str(error)) from error
+
+
+def _kill(process: subprocess.Popen[bytes]) -> None:
+    """Kill a command not yet waited for, with every process it started."""
+    with contextlib.suppress(OSError):  # It may have finished.
+        os.killpg(process.pid, signal.SIGKILL)
 
 
 def _data(process: subprocess.Popen[bytes], deadline: float) -> dict:
@@ -181,8 +198,10 @@ def _data(process: subprocess.Popen[bytes], deadline: float) -> dict:
         output, _ = process.communicate(timeout=max(deadline - time.monotonic(), 0.0))
         answer = json.loads(output)
         data = answer["command"]["data"] if answer["status"] == "SUCCESS" else None
-    except (subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
-        process.kill()
+    except subprocess.TimeoutExpired:
+        _kill(process)
+        return {}
+    except (ValueError, KeyError, TypeError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -191,19 +210,24 @@ def _windows(groups: list) -> tuple[Quota, ...]:
     """Convert Antigravity buckets to windows: the primary scope first, then by duration."""
     found = []
     for group in groups:
+        if not isinstance(group, dict):
+            continue
         model = group.get("name") or "?"
         for bucket in group.get("buckets") or ():
-            remaining = bucket.get("remaining_fraction")
-            if not isinstance(remaining, int | float):
+            if not isinstance(bucket, dict) or not _is_number(bucket.get("remaining_fraction")):
                 continue
             key = bucket.get("window") or "?"
             name, kind = WINDOWS.get(key, (key, key))
             window = Quota(
                 name=name,
                 group=kind,
-                used_percent=max(0.0, min(100.0, (1.0 - remaining) * 100.0)),
+                used_percent=max(0.0, min(100.0, (1.0 - bucket["remaining_fraction"]) * 100.0)),
                 resets_at=iso_epoch(bucket.get("reset_time")),
                 scope=SCOPES.get(model, model),
             )
             found.append(window)
     return tuple(sorted(found, key=lambda q: (q.scope != AG_PRIMARY, group_rank(q.group))))
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)

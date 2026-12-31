@@ -130,7 +130,11 @@ def test_an_old_reading_keeps_its_windows_but_not_its_values(clock):
     assert service.readings()[Source.CLAUDE].pending
 
 
-@pytest.mark.parametrize("text", ["{ not json", "[]", "null", "{}", '{"reading": {"at": 1.0}}'])
+@pytest.mark.parametrize("text", [
+    "{ not json", "[]", "null", "{}", '{"reading": {"at": 1.0}}',
+    '{"written_at": "soon", "due_at": 0, "backoff": 0, "reading": null}',
+    '{"written_at": 1, "due_at": null, "backoff": 0, "reading": null}',
+])
 def test_a_corrupt_record_is_asked_for_again(text):
     quota.CACHE_DIR.mkdir()
     (quota.CACHE_DIR / "quota-cc.json").write_text(text)

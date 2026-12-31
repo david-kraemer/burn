@@ -138,12 +138,14 @@ def _record_loaded(path: pathlib.Path) -> Record:
         if reading is not None:
             spend, credits = reading["spend"], reading["credits"]
             reading = Reading(
-                at=reading["at"],
+                at=float(reading["at"]),
                 windows=tuple(Quota(**window) for window in reading["windows"]),
                 spend=None if spend is None else Spend(**spend),
                 credits=None if credits is None else Credits(**credits),
             )
-        return Record(saved["written_at"], saved["due_at"], saved["backoff"], reading)
+        return Record(
+            float(saved["written_at"]), float(saved["due_at"]), float(saved["backoff"]), reading
+        )
     except (OSError, ValueError, KeyError, TypeError):
         return Record()
 
