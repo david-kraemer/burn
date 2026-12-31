@@ -9,5 +9,6 @@ from .keys import *
 from .model import *
 from .quota import *
 from .state import *
+from .transcripts import *
 from .views import *
 from .widgets import *

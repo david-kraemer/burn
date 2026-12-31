@@ -9,11 +9,11 @@ import itertools
 import json
 import os
 import pathlib
+import threading
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 
 from .format import id_short
-from .ingest import CLAUDE_ROOT, claude_usage, transcript_records
 from .model import (
     BLOCK,
     CACHE_READ_WEIGHT,
@@ -26,11 +26,18 @@ from .model import (
     Usage,
     calls_threads,
 )
+from .transcripts import CLAUDE_ROOT, claude_usage, transcript_records
 
 __all__ = []
 
 RATES_CACHE = pathlib.Path.home() / ".cache" / "burn" / "rates.json"
 RATES_TTL = 86400
+
+# Held while rates are solved: concurrent misses would each scan the whole tree
+# and share one scratch file.
+_SOLVING = threading.Lock()
+# The epoch of the newest solved rates. None until the first solve.
+_solved_epoch: int | None = None
 
 # A recreated cache token costs 1.25 units. A cache read costs 0.1.
 IDLE_PREMIUM = CACHE_WRITE_WEIGHT - CACHE_READ_WEIGHT
@@ -213,9 +220,29 @@ def spend_projected(spent: float, elapsed: float, remaining: float) -> float:
 # ---------------------------------------------------------------------- billing
 
 
+def rates_warm() -> None:
+    """Solve the current epoch's rates, unless they are solved already.
+
+    A stale disk cache costs a scan of every Claude transcript. Call this from
+    a worker thread, never from the event loop.
+    """
+    global _solved_epoch
+    epoch = int(time.time() // RATES_TTL)
+    with _SOLVING:
+        _rates_within(epoch)
+        _solved_epoch = epoch
+
+
 def rates_solved() -> Mapping[str, tuple[float, int]]:
-    """Dollars per weighted megatoken per model, from closed sessions with no subagent traffic."""
-    return _rates_within(int(time.time() // RATES_TTL))
+    """Dollars per weighted megatoken per model, from closed sessions with no subagent traffic.
+
+    Return the newest rates solved, even if their epoch has ended. Only
+    :func:`rates_warm` starts a new epoch, so a frame drawn as the epoch turns
+    does not wait for the scan. The first call solves if nothing has yet.
+    """
+    if _solved_epoch is None:
+        rates_warm()
+    return _rates_within(_solved_epoch)
 
 
 def call_dollars(call: Call) -> float:

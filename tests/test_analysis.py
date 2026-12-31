@@ -1,6 +1,9 @@
 """Attribution, quota blocks, cache waste, and the billing cache."""
 
+import concurrent.futures
 import json
+import threading
+import time
 
 import pytest
 
@@ -186,6 +189,54 @@ def test_rates_are_solved_once_and_memoised(monkeypatch):
     assert analysis.rates_solved() == {"m": (2.0, 1)}
     assert analysis.rates_solved() == {"m": (2.0, 1)}
     assert len(calls) == 1
+
+
+def test_concurrent_misses_solve_rates_once(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        analysis, "_cached_rates", lambda: calls.append(1) or time.sleep(0.05) or {"m": (2.0, 1)}
+    )
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for solving in [pool.submit(analysis.rates_warm) for _ in range(8)]:
+            solving.result()
+    assert len(calls) == 1
+    assert analysis.rates_solved() == {"m": (2.0, 1)}
+
+
+def test_a_new_epoch_keeps_the_old_rates_until_warmed(monkeypatch):
+    """A frame drawn as the epoch turns must not wait for the scan."""
+    answers = [{"m": (1.0, 1)}, {"m": (2.0, 1)}]
+    monkeypatch.setattr(analysis, "_cached_rates", lambda: answers.pop(0))
+    analysis.rates_warm()
+    now = time.time()
+    monkeypatch.setattr(analysis.time, "time", lambda: now + analysis.RATES_TTL)
+    assert analysis.rates_solved() == {"m": (1.0, 1)}
+    analysis.rates_warm()
+    assert analysis.rates_solved() == {"m": (2.0, 1)}
+
+
+def test_rates_in_use_stay_readable_while_the_next_epoch_is_solved(monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(analysis, "_cached_rates", lambda: {"m": (1.0, 1)})
+    analysis.rates_warm()
+
+    def slow():
+        started.set()
+        release.wait(5)
+        return {"m": (2.0, 1)}
+
+    monkeypatch.setattr(analysis, "_cached_rates", slow)
+    now = time.time()
+    monkeypatch.setattr(analysis.time, "time", lambda: now + analysis.RATES_TTL)
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        solving = pool.submit(analysis.rates_warm)
+        assert started.wait(5)
+        during = analysis.rates_solved()
+        assert not solving.done(), "reading rates must not wait for the solve"
+        release.set()
+        solving.result()
+    assert during == {"m": (1.0, 1)}
+    assert analysis.rates_solved() == {"m": (2.0, 1)}
 
 
 # ------------------------------------------------------------------ subagents

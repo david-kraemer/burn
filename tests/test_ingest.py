@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import threading
 import time
 
@@ -451,6 +452,161 @@ def test_widening_within_the_retained_span_does_not_re_read(trees, monkeypatch):
     monkeypatch.setattr(ingest, "_tail", lambda p, o: offsets.append(o) or tail(p, o))
     asyncio.run(tailer.sample(600))
     assert offsets and 0 not in offsets
+
+
+# --------------------------------------------------------------- bounded memory
+
+
+HOUR = 3600
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Move the Tailer's clock forward by a number of hours."""
+    from burn import ingest
+
+    start = time.time()
+
+    def ahead(hours):
+        monkeypatch.setattr(ingest.time, "time", lambda: start + hours * HOUR)
+
+    return ahead
+
+
+def bash(call_id):
+    return recent(message={"content": [{"type": "tool_use", "id": call_id, "name": "Bash"}]})
+
+
+def bash_result(call_id):
+    return {"type": "user", "timestamp": stamped(0), "sessionId": "session-one",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": call_id}]}}
+
+
+def held(tailer):
+    return set(tailer._offsets), set(tailer._carry), set(tailer._swept)
+
+
+def test_a_file_idle_past_the_retained_span_is_forgotten(trees, clock):
+    path = trees / "-proj" / "session-one-two-three.jsonl"
+    appended(path, bash("orphan"))
+    tailer = Tailer(remote=False)
+    asyncio.run(tailer.sample(300))
+    assert held(tailer) == ({path}, {path}, {path})
+    clock(9)  # Out of the sweep's reach, inside the retained ten hours.
+    asyncio.run(tailer.sample(300))
+    assert held(tailer) == ({path}, {path}, {path})
+    clock(11)
+    asyncio.run(tailer.sample(300))
+    assert held(tailer) == (set(), set(), set())
+
+
+def test_a_deleted_file_is_forgotten(trees, clock):
+    path = trees / "-proj" / "session-one-two-three.jsonl"
+    appended(path, recent())
+    tailer = Tailer(remote=False)
+    asyncio.run(tailer.sample(300))
+    path.unlink()
+    clock(11)
+    asyncio.run(tailer.sample(300))
+    assert held(tailer) == (set(), set(), set())
+
+
+def test_a_backdated_file_with_live_calls_is_not_counted_twice(trees):
+    """An old mtime does not prove old records: rsync and cp -p set it freely."""
+    path = trees / "-proj" / "session-one-two-three.jsonl"
+    appended(path, bash("t1"), bash_result("t1"))
+    tailer = Tailer(remote=False)
+    asyncio.run(tailer.sample(300))
+    os.utime(path, (0, 0))
+    asyncio.run(tailer.sample(300))
+    assert path in tailer._offsets
+    appended(path, bash_result("unknown"))
+    assert len(asyncio.run(tailer.sample(300)).tools) == 1
+
+
+def test_a_forgotten_file_that_grows_again_counts_only_what_is_new(trees, clock):
+    path = trees / "-proj" / "session-one-two-three.jsonl"
+    appended(path, claude_assistant(timestamp=stamped(0), requestId="old"))
+    tailer = Tailer(remote=False)
+    asyncio.run(tailer.sample(300))
+    clock(11)
+    asyncio.run(tailer.sample(300))
+    assert path not in tailer._offsets
+    appended(path, claude_assistant(timestamp=stamped(-11 * HOUR), requestId="new"))
+    os.utime(path, (time.time() + 11 * HOUR,) * 2)
+    (call,) = asyncio.run(tailer.sample(300)).calls
+    assert call.at > time.time() + 10 * HOUR
+
+
+def test_unanswered_tool_calls_are_bounded_oldest_first(monkeypatch):
+    from burn import ingest
+
+    monkeypatch.setattr(ingest, "MAX_PENDING", 3)
+    carry = Carry()
+    _read_claude([bash(f"t{n}") for n in range(5)], carry)
+    assert list(carry.pending) == ["t2", "t3", "t4"]
+    results = [bash_result(f"t{n}") for n in range(5)]
+    assert len(_read_claude(results, carry).tools) == 3
+    assert carry.pending == {}
+
+
+def test_codex_and_antigravity_unanswered_calls_are_bounded(monkeypatch):
+    from burn import ingest
+
+    monkeypatch.setattr(ingest, "MAX_PENDING", 3)
+    codex_carry, ag_carry = Carry(), Carry()
+    _read_codex(
+        [codex("response_item", {"type": "function_call", "call_id": n, "name": "exec"})
+         for n in range(5)],
+        codex_carry,
+    )
+    assert list(codex_carry.pending) == [2, 3, 4]
+    _read_antigravity([ag_plan(1, "a", "b", "c", "d", "e")], ag_carry)
+    assert list(ag_carry.queue) == ["c", "d", "e"]
+
+
+def test_an_idle_tick_reuses_the_sorted_records(trees):
+    path = trees / "-proj" / "session-one-two-three.jsonl"
+    appended(path, bash("t1"), bash_result("t1"))
+    tailer = Tailer(remote=False)
+    first = asyncio.run(tailer.sample(300))
+    idle = asyncio.run(tailer.sample(300))
+    assert idle.calls is first.calls and idle.tools is first.tools
+
+    # Written later, stamped earlier: a new record must still be sorted in.
+    appended(path, claude_assistant(timestamp=stamped(60), requestId="r2"))
+    grown = asyncio.run(tailer.sample(300))
+    assert len(grown.calls) == 2
+    assert [c.at for c in grown.calls] == sorted(c.at for c in grown.calls)
+
+
+def test_forgetting_a_call_refreshes_the_sorted_records(trees, clock):
+    path = trees / "-proj" / "session-one-two-three.jsonl"
+    appended(path, recent())
+    tailer = Tailer(remote=False)
+    assert len(asyncio.run(tailer.sample(300)).calls) == 1
+    clock(11)
+    assert asyncio.run(tailer.sample(300)).calls == ()
+
+
+# ---------------------------------------------------------------- billing rates
+
+
+def test_a_sample_solves_rates_off_the_event_loop(trees, monkeypatch):
+    """Drawing the snapshot then finds them solved."""
+    from burn import analysis
+
+    solvers = []
+    monkeypatch.setattr(
+        analysis, "_cached_rates",
+        lambda: solvers.append(threading.current_thread()) or {"claude-opus-5": (2.0, 1)},
+    )
+    appended(trees / "-proj" / "session-one-two-three.jsonl", recent())
+    snapshot = asyncio.run(Tailer(remote=False).sample(60))
+    assert len(solvers) == 1 and solvers[0] is not threading.main_thread()
+    (row,) = analysis.snapshot_table(snapshot)
+    assert row.cost > 0
+    assert len(solvers) == 1, "drawing must not solve again"
 
 
 # ------------------------------------------------------------------ antigravity
