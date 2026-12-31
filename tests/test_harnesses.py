@@ -5,14 +5,13 @@ import re
 
 import pytest
 
-from burn.adapters import HARNESSES, QUOTA_ADAPTERS, antigravity, base
-from burn.adapters.antigravity import Carry as AntigravityCarry
-from burn.adapters.antigravity import _parsed as _read_antigravity
-from burn.adapters.base import expect_result
-from burn.adapters.claude import Carry as ClaudeCarry
-from burn.adapters.claude import _parsed as _read_claude
-from burn.adapters.codex import Carry as CodexCarry
-from burn.adapters.codex import _parsed as _read_codex
+from burn.agents import (
+    ACCOUNTS,
+    HARNESSES,
+    AntigravityHarness,
+    ClaudeHarness,
+    CodexHarness,
+)
 from burn.model import Source
 from transcripts import (
     ag_plan,
@@ -23,8 +22,12 @@ from transcripts import (
     bash_result,
     claude_assistant,
     codex,
+    parsed,
+    seeded,
     token_count,
 )
+
+CLAUDE, CODEX, ANTIGRAVITY = ClaudeHarness(), CodexHarness(), AntigravityHarness()
 
 # --------------------------------------------------------------------- registry
 
@@ -34,9 +37,9 @@ def test_every_agent_has_one_harness_in_display_order():
 
 
 def test_an_account_belongs_to_a_registered_agent():
-    accounts = [adapter.source for adapter in QUOTA_ADAPTERS]
+    accounts = [account.source for account in ACCOUNTS]
     assert len(set(accounts)) == len(accounts) and set(accounts) <= set(Source)
-    assert all(adapter.timeout > 0 for adapter in QUOTA_ADAPTERS)
+    assert all(account.timeout > 0 for account in ACCOUNTS)
 
 
 def test_every_agent_has_a_short_label_and_a_color_of_its_own():
@@ -45,30 +48,24 @@ def test_every_agent_has_a_short_label_and_a_color_of_its_own():
     assert len({style.color for style in styles}) == len(styles)
 
 
-def test_each_harness_carries_only_its_own_state(tmp_path):
+def test_each_harness_remembers_in_a_type_of_its_own():
     """No agent's parser can see, or be broken by, another's state."""
-    path = tmp_path / "conversation" / "a" / "b" / "rollout-x.jsonl"
-    seeds = [harness.seed(path) for harness in HARNESSES]
-    assert len({type(seed) for seed in seeds}) == len(HARNESSES)
-    held = {type(seed): set(type(seed).__dataclass_fields__) for seed in seeds}
-    assert held[ClaudeCarry] == {"prompt", "pending"}
-    assert held[CodexCarry] == {"session", "project", "model", "prompt", "pending", "total"}
-    assert held[AntigravityCarry] == {"session", "prompt", "queue"}
+    kinds = [type(seeded(harness)) for harness in HARNESSES]
+    assert len(set(kinds)) == len(HARNESSES)
 
 
-def test_a_seed_is_new_for_each_file(tmp_path):
-    path = tmp_path / "conversation" / "a" / "b" / "rollout-x.jsonl"
-    for harness in HARNESSES:
-        one, two = harness.seed(path), harness.seed(path)
-        held = "queue" if harness.source == Source.ANTIGRAVITY else "pending"
-        assert getattr(one, held) is not getattr(two, held)
+def test_files_do_not_share_what_is_remembered():
+    first, second = seeded(CLAUDE), seeded(CLAUDE)
+    parsed(CLAUDE, [bash("t1")], first)
+    assert parsed(CLAUDE, [bash_result("t1")], second).tools == ()
+    assert len(parsed(CLAUDE, [bash_result("t1")], first).tools) == 1
 
 
 # ----------------------------------------------------------------------- claude
 
 
 def test_claude_call_carries_usage_project_and_session():
-    fragment = _read_claude([claude_assistant()], ClaudeCarry())
+    fragment = parsed(CLAUDE, [claude_assistant()], seeded(CLAUDE))
     (_, call), = fragment.calls
     assert call.usage.input == 10
     assert call.usage.cache_read == 30
@@ -79,15 +76,16 @@ def test_claude_call_carries_usage_project_and_session():
 def test_claude_merges_the_records_of_one_call():
     # One API call is written as several records, each repeating the usage.
     lines = [claude_assistant(), claude_assistant(message={"content": [{"type": "text"}]})]
-    fragment = _read_claude(lines, ClaudeCarry())
+    fragment = parsed(CLAUDE, lines, seeded(CLAUDE))
     assert len(fragment.calls) == 1
 
 
 def test_claude_registers_tool_use_from_a_record_with_no_usage_of_its_own():
     # The later content-block records carry the tool_use blocks but no usage.
     # Dropping them loses every tool result that follows.
-    carry = ClaudeCarry()
-    _read_claude(
+    carry = seeded(CLAUDE)
+    parsed(
+        CLAUDE,
         [
             claude_assistant(),
             claude_assistant(
@@ -104,45 +102,49 @@ def test_claude_registers_tool_use_from_a_record_with_no_usage_of_its_own():
         "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
                                  "content": "x" * 400}]},
     }
-    fragment = _read_claude([result], carry)
+    fragment = parsed(CLAUDE, [result], carry)
     assert [t.name for t in fragment.tools] == ["Bash"]
     assert fragment.tools[0].size > 400
 
 
 def test_claude_flags_fan_out():
-    fragment = _read_claude(
+    fragment = parsed(
+        CLAUDE,
         [claude_assistant(message={"content": [{"type": "tool_use", "id": "t", "name": "Task"}]})],
-        ClaudeCarry(),
+        seeded(CLAUDE),
     )
     assert fragment.fanout == ("cc|m1|r1",)
 
 
 def test_claude_ignores_synthetic_and_unusable_records():
     for unusable in ({"message": {"model": "<synthetic>"}}, {"timestamp": "not a date"}):
-        assert _read_claude([claude_assistant(**unusable)], ClaudeCarry()).calls == ()
+        assert parsed(CLAUDE, [claude_assistant(**unusable)], seeded(CLAUDE)).calls == ()
 
 
 def test_claude_attaches_the_latest_user_prompt():
-    carry = ClaudeCarry()
-    _read_claude(
+    carry = seeded(CLAUDE)
+    parsed(
+        CLAUDE,
         [{"type": "user", "timestamp": "2026-09-11T11:59:00Z",
           "message": {"content": "why is this slow"}}],
         carry,
     )
-    (_, call), = _read_claude([claude_assistant()], carry).calls
+    (_, call), = parsed(CLAUDE, [claude_assistant()], carry).calls
     assert call.prompt == "why is this slow"
 
 
 def test_codex_call_inherits_model_and_project_from_earlier_headers():
-    carry = CodexCarry(session="s")
-    _read_codex(
+    carry = seeded(CODEX, "s")
+    parsed(
+        CODEX,
         [
             codex("session_meta", {"session_id": "abcdefghij", "cwd": "/home/d/spade"}),
             codex("turn_context", {"model": "gpt-5.6-luna"}),
         ],
         carry,
     )
-    fragment = _read_codex(
+    fragment = parsed(
+        CODEX,
         [codex("event_msg", {"type": "token_count", "info": {"last_token_usage": {
             "input_tokens": 100, "cached_input_tokens": 90,
             "cache_write_input_tokens": 5, "output_tokens": 7, "total_tokens": 107}}})],
@@ -157,10 +159,11 @@ def test_codex_call_inherits_model_and_project_from_earlier_headers():
 def test_codex_windows_are_named_by_their_length_not_by_key():
     # For six weeks of one history the only gauge present was the seven-day
     # one, reported under the key "primary".
-    fragment = _read_codex(
+    fragment = parsed(
+        CODEX,
         [codex("event_msg", {"type": "token_count", "rate_limits": {
             "primary": {"used_percent": 12.0, "window_minutes": 10080}}})],
-        CodexCarry(),
+        seeded(CODEX),
     )
     assert [(w.name, w.group, w.used_percent) for w in fragment.limits] == [
         ("7d00h", "weekly", 12.0)
@@ -168,11 +171,12 @@ def test_codex_windows_are_named_by_their_length_not_by_key():
 
 
 def test_codex_windows_come_back_shortest_window_first():
-    fragment = _read_codex(
+    fragment = parsed(
+        CODEX,
         [codex("event_msg", {"type": "token_count", "rate_limits": {
             "primary": {"used_percent": 1.0, "window_minutes": 10080},
             "secondary": {"used_percent": 2.0, "window_minutes": 300}}})],
-        CodexCarry(),
+        seeded(CODEX),
     )
     assert [(w.name, w.group) for w in fragment.limits] == [
         ("5h00m", "session"), ("7d00h", "weekly"),
@@ -186,14 +190,15 @@ def test_codex_limits_without_windows_do_not_replace_earlier_ones():
 
     first, later = "2026-08-01T10:00:00Z", "2026-08-01T10:05:00Z"
     known = limits({"used_percent": 12.0, "window_minutes": 300}, first)
-    fragment = _read_codex([known, limits(None, later)], CodexCarry())
+    fragment = parsed(CODEX, [known, limits(None, later)], seeded(CODEX))
     assert [w.used_percent for w in fragment.limits] == [12.0]
-    assert fragment == _read_codex([known], CodexCarry()), "and they keep their own time"
+    assert fragment == parsed(CODEX, [known], seeded(CODEX)), "and they keep their own time"
 
 
 def test_codex_pairs_tool_calls_with_their_output():
-    carry = CodexCarry(session="s")
-    fragment = _read_codex(
+    carry = seeded(CODEX, "s")
+    fragment = parsed(
+        CODEX,
         [
             codex("response_item", {"type": "function_call", "call_id": "c1", "name": "exec"}),
             codex("response_item", {"type": "function_call_output", "call_id": "c1",
@@ -219,14 +224,14 @@ def test_claude_keeps_the_final_usage_of_a_call_written_as_several_records():
     # count; only the call's last record carries the final usage.
     partial = claude_assistant(message={"usage": {"input_tokens": 2, "output_tokens": 1}})
     final = claude_assistant(message={"usage": {"input_tokens": 2, "output_tokens": 247}})
-    (_, call), = _read_claude([partial, final], ClaudeCarry()).calls
+    (_, call), = parsed(CLAUDE, [partial, final], seeded(CLAUDE)).calls
     assert call.usage.output == 247
 
 
 def test_claude_marks_subagent_requests_as_sidechain():
-    (_, call), = _read_claude([claude_assistant(isSidechain=True)], ClaudeCarry()).calls
+    (_, call), = parsed(CLAUDE, [claude_assistant(isSidechain=True)], seeded(CLAUDE)).calls
     assert call.sidechain
-    (_, call), = _read_claude([claude_assistant()], ClaudeCarry()).calls
+    (_, call), = parsed(CLAUDE, [claude_assistant()], seeded(CLAUDE)).calls
     assert not call.sidechain
 
 
@@ -241,68 +246,64 @@ def test_codex_does_not_count_a_repeated_token_count_twice():
         token_count("2026-11-03T20:52:30Z", two, {"input_tokens": 400, "output_tokens": 40,
                                                    "total_tokens": 440}),
     ]
-    assert len(_read_codex(events, CodexCarry(session="s")).calls) == 2
+    assert len(parsed(CODEX, events, seeded(CODEX, "s")).calls) == 2
 
 
 def test_codex_repeat_split_across_reads_is_still_one_request():
     usage = {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}
-    carry = CodexCarry(session="s")
-    assert len(_read_codex([token_count("2026-11-03T20:51:49Z", usage, usage)], carry).calls) == 1
-    assert _read_codex([token_count("2026-11-03T20:51:51Z", usage, usage)], carry).calls == ()
+    carry = seeded(CODEX, "s")
+    assert len(parsed(CODEX, [token_count("2026-11-03T20:51:49Z", usage, usage)], carry).calls) == 1
+    assert parsed(CODEX, [token_count("2026-11-03T20:51:51Z", usage, usage)], carry).calls == ()
 
 
 def test_unanswered_tool_calls_are_bounded_oldest_first(monkeypatch):
-    monkeypatch.setattr(base, "MAX_PENDING", 3)
-    carry = ClaudeCarry()
-    _read_claude([bash(f"t{n}") for n in range(5)], carry)
-    assert list(carry.pending) == ["t2", "t3", "t4"]
-    results = [bash_result(f"t{n}") for n in range(5)]
-    assert len(_read_claude(results, carry).tools) == 3
-    assert carry.pending == {}
+    monkeypatch.setattr("burn.agents.base.MAX_PENDING", 3)
+    carry = seeded(CLAUDE)
+    parsed(CLAUDE, [bash(f"t{n}") for n in range(5)], carry)
+    answered = [len(parsed(CLAUDE, [bash_result(f"t{n}")], carry).tools) for n in range(5)]
+    assert answered == [0, 0, 1, 1, 1]
 
 
 def test_malformed_tool_calls_do_not_displace_real_ones(monkeypatch):
-    monkeypatch.setattr(base, "MAX_PENDING", 1)
-    carry = ClaudeCarry()
-    expect_result(carry.pending, "t1", "Bash")
-    for call_id, name in ((None, "Bash"), ("t2", None), ("t3", "")):
-        expect_result(carry.pending, call_id, name)
-    assert carry.pending == {"t1": "Bash"}
+    monkeypatch.setattr("burn.agents.base.MAX_PENDING", 1)
+    carry = seeded(CLAUDE)
+    malformed = [
+        claude_assistant(message={"content": [{"type": "tool_use", "id": call_id, "name": name}]})
+        for call_id, name in ((None, "Bash"), ("t2", None), ("t3", ""))
+    ]
+    parsed(CLAUDE, [bash("t1"), *malformed], carry)
+    assert len(parsed(CLAUDE, [bash_result("t1")], carry).tools) == 1
 
 
 def test_codex_and_antigravity_unanswered_calls_are_bounded(monkeypatch):
-    monkeypatch.setattr(base, "MAX_PENDING", 3)
-    monkeypatch.setattr(antigravity, "MAX_PENDING", 3)
-    codex_carry, ag_carry = CodexCarry(), AntigravityCarry()
-    _read_codex(
-        [codex("response_item", {"type": "function_call", "call_id": n, "name": "exec"})
-         for n in range(5)],
-        codex_carry,
-    )
-    assert list(codex_carry.pending) == [2, 3, 4]
-    _read_antigravity([ag_plan(1, "a", "b", "c", "d", "e")], ag_carry)
-    assert list(ag_carry.queue) == ["c", "d", "e"]
+    monkeypatch.setattr("burn.agents.base.MAX_PENDING", 3)
+    monkeypatch.setattr("burn.agents.antigravity.MAX_PENDING", 3)
+    made = [codex("response_item", {"type": "function_call", "call_id": n, "name": f"exec{n}"})
+            for n in range(5)]
+    answers = [codex("response_item", {"type": "function_call_output", "call_id": n})
+               for n in range(5)]
+    assert [t.name for t in parsed(CODEX, made + answers).tools] == ["exec2", "exec3", "exec4"]
+    steps = [ag_plan(1, "a", "b", "c", "d", "e"), *(ag_result(n, "x") for n in range(2, 7))]
+    assert [t.name for t in parsed(ANTIGRAVITY, steps).tools] == ["c", "d", "e"]
 
 
 # ------------------------------------------------------------------ antigravity
 
 
 def test_antigravity_user_input_loses_its_wrapper():
-    carry = AntigravityCarry(session="conv")
-    _read_antigravity([ag_user(0, "audit the PR"), ag_plan(1)], carry)
-    assert carry.prompt == "audit the PR"
+    carry = seeded(ANTIGRAVITY, "conv")
+    ((_, call),) = parsed(ANTIGRAVITY, [ag_user(0, "audit the PR"), ag_plan(1)], carry).calls
+    assert call.prompt == "audit the PR"
 
 
 def test_antigravity_input_without_a_wrapper_drops_its_metadata():
-    carry = AntigravityCarry()
-    _read_antigravity(
-        [ag_step(0, "USER_INPUT", content="plain ask\n<ADDITIONAL_METADATA>x")], carry
-    )
-    assert carry.prompt == "plain ask"
+    asked = ag_step(0, "USER_INPUT", content="plain ask\n<ADDITIONAL_METADATA>x")
+    ((_, call),) = parsed(ANTIGRAVITY, [asked, ag_plan(1)]).calls
+    assert call.prompt == "plain ask"
 
 
 def test_antigravity_tokens_map_to_uncached_input_and_cache_reads():
-    fragment = _read_antigravity([ag_user(0, "go"), ag_plan(4)], AntigravityCarry(session="conv"))
+    fragment = parsed(ANTIGRAVITY, [ag_user(0, "go"), ag_plan(4)], seeded(ANTIGRAVITY, "conv"))
     ((tag, call),) = fragment.calls
     assert tag == "ag|conv|4"
     assert call.source == Source.ANTIGRAVITY
@@ -317,14 +318,15 @@ def test_antigravity_tokens_map_to_uncached_input_and_cache_reads():
     {"status": "RUNNING"}, {"created_at": "not a time"}, {"model": None}, {"step_index": None},
 ])
 def test_antigravity_skips_unfinished_or_incomplete_steps(change):
-    fragment = _read_antigravity([ag_plan(1, "read_file", **change)], AntigravityCarry())
+    fragment = parsed(ANTIGRAVITY, [ag_plan(1, "read_file", **change)], seeded(ANTIGRAVITY))
     assert fragment.calls == ()
 
 
 def test_antigravity_results_match_their_calls_in_order():
-    fragment = _read_antigravity(
+    fragment = parsed(
+        ANTIGRAVITY,
         [ag_plan(1, "read_file", "run_command"), ag_result(2, "abc"), ag_result(3, "defgh")],
-        AntigravityCarry(session="conv"),
+        seeded(ANTIGRAVITY, "conv"),
     )
     assert [(t.name, t.size, t.session) for t in fragment.tools] == [
         ("read_file", 3, "conv"), ("run_command", 5, "conv"),
@@ -332,27 +334,28 @@ def test_antigravity_results_match_their_calls_in_order():
 
 
 def test_antigravity_queue_survives_a_split_read():
-    carry = AntigravityCarry()
-    _read_antigravity([ag_plan(1, "read_file", "run_command"), ag_result(2, "a")], carry)
-    fragment = _read_antigravity([ag_result(3, "bb")], carry)
+    carry = seeded(ANTIGRAVITY)
+    parsed(ANTIGRAVITY, [ag_plan(1, "read_file", "run_command"), ag_result(2, "a")], carry)
+    fragment = parsed(ANTIGRAVITY, [ag_result(3, "bb")], carry)
     assert [(t.name, t.size) for t in fragment.tools] == [("run_command", 2)]
 
 
 def test_a_new_turn_drops_an_interrupted_turns_calls():
-    fragment = _read_antigravity(
+    fragment = parsed(
+        ANTIGRAVITY,
         [ag_plan(1, "run_command", "read_file"), ag_result(2, "a"),
          ag_user(3, "stop"), ag_plan(4, "grep_search"), ag_result(5, "bb")],
-        AntigravityCarry(),
+        seeded(ANTIGRAVITY),
     )
     assert [t.name for t in fragment.tools] == ["run_command", "grep_search"]
 
 
 def test_antigravity_result_without_a_call_is_ignored():
-    assert _read_antigravity([ag_result(2, "orphan")], AntigravityCarry()).tools == ()
+    assert parsed(ANTIGRAVITY, [ag_result(2, "orphan")], seeded(ANTIGRAVITY)).tools == ()
 
 
 @pytest.mark.parametrize("name", ["invoke_subagent", "run_workflow", "swarm"])
 def test_antigravity_fanout_tools_mark_the_call(name):
-    fragment = _read_antigravity([ag_plan(1, "read_file", name)], AntigravityCarry(session="c"))
+    fragment = parsed(ANTIGRAVITY, [ag_plan(1, "read_file", name)], seeded(ANTIGRAVITY, "c"))
     ((tag, call),) = fragment.calls
     assert tag == "ag|c|1" and call.fanout

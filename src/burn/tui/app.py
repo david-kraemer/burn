@@ -1,9 +1,8 @@
 """Run the interactive loop.
 
-One thread owns the view, the store and the screen. Reading a few hundred
-transcripts takes long enough to feel, so a second thread reads them from a plan
-and hands back a batch, which the loop applies. It waits for a keypress, a
-finished read or the next tick, whichever is first, so a key is served while a
+Reading a few hundred transcripts takes long enough to feel, so every read after
+the first runs on another thread, one at a time. The loop waits for a keypress,
+a finished read or the next tick, whichever is first, so a key is served while a
 read is still in flight. Every keypress replaces the view outright.
 """
 
@@ -24,12 +23,10 @@ from collections.abc import Iterator
 from rich.console import Console
 from rich.live import Live
 
-from ..adapters import QUOTA_ADAPTERS
-from ..analysis import rates_warm
-from ..api import snapshot_sampled
+from ..api import snapshot_sampled, transcripts_read
 from ..background import run_detached
 from ..quota import QuotaService
-from ..store import MemoryStore, ReadBatch, ReadPlan, read_batch
+from ..store import MemoryStore, StoredData, TranscriptStore
 from .dashboard import snapshot_dashboard
 from .keys import key_apply
 from .state import View, view_rows
@@ -43,31 +40,31 @@ def console_monitor(view: View, remote: bool = True, console: Console | None = N
     """Redraw on a timer or after a keypress, until the quit key."""
     console = Console() if console is None else console
     store = MemoryStore()
-    with _inbox() as inbox, QuotaService(QUOTA_ADAPTERS, remote=remote) as quotas:
+    with _inbox() as inbox, QuotaService(remote=remote) as quotas:
         # Sample before the alternate screen so the first frame isn't empty.
         # Do not wait for quota data. Use the cached window shape for meter
         # height. Add the values after the request completes.
         snapshot = snapshot_sampled(store, quotas, view.window)
         with Live(console=console, screen=True, auto_refresh=False) as live:
-            reading: concurrent.futures.Future[ReadBatch] | None = None
-            planned = view.window
+            reading: concurrent.futures.Future[StoredData] | None = None
+            window = view.window
             due = time.monotonic() + view.interval
             while True:
                 frame = snapshot_dashboard(snapshot, view, console.size.height)
                 live.update(frame, refresh=True)
                 now = time.monotonic()
                 # A new window is due at once: a wider one needs older files.
-                expired = now >= due or view.window != planned
+                expired = now >= due or view.window != window
                 if reading is None and not view.paused and expired:
-                    planned = view.window
-                    reading = _reading(store.plan_read(planned), inbox)
+                    window = view.window
+                    reading = _reading(store, window, inbox)
 
                 # Wait on the clock only when no other event can wake us.
                 # A running read wakes us when it completes.
                 idle = view.paused or reading is not None
                 keys = inbox.wait(None if idle else max(0.0, due - now))
                 if reading is not None and reading.done():
-                    snapshot = store.apply(reading.result()).snapshot(quotas.poll())
+                    snapshot = reading.result().snapshot(quotas.poll())
                     reading = None
                     due = time.monotonic() + view.interval
                 for key in keys:
@@ -139,15 +136,15 @@ def _inbox() -> Iterator[Inbox]:
         inbox.close()
 
 
-def _reading(plan: ReadPlan, inbox: Inbox) -> concurrent.futures.Future[ReadBatch]:
-    """Carry out a plan on another thread, then wake the loop."""
+def _reading(
+    store: TranscriptStore, window: int, inbox: Inbox
+) -> concurrent.futures.Future[StoredData]:
+    """Read on another thread, then wake the loop. Leave the store alone until then.
 
-    def work() -> ReadBatch:
-        batch = read_batch(plan)
-        rates_warm()  # Here, so that drawing never scans the transcripts.
-        return batch
-
-    reading = run_detached(work)
+    Quitting does not wait for it. It writes nothing but the rates cache, which
+    is replaced in one step.
+    """
+    reading = run_detached(lambda: transcripts_read(store, window))
     reading.add_done_callback(lambda _: inbox.wake())
     return reading
 

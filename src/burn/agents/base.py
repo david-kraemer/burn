@@ -1,9 +1,9 @@
-"""What a provider adapter is, and the few helpers that adapters share.
+"""What burn needs to know about an agent, and the few helpers that agents share.
 
-A provider has up to two adapters. A :class:`HarnessAdapter` finds and parses
-its transcripts. A :class:`QuotaAdapter` asks its account for quota data. Each
-provider's module is self-contained: the state that one parser carries between
-reads is that module's own type, which nothing else looks into.
+A :class:`Harness` finds and parses an agent's transcripts. An :class:`Account`
+asks for its quota, for an agent whose transcripts do not hold it. Each agent's
+module is self-contained: what its parser remembers between reads is its own
+type, which nothing else looks into.
 """
 
 from __future__ import annotations
@@ -11,17 +11,20 @@ from __future__ import annotations
 import dataclasses
 import json
 import pathlib
+import threading
 import typing
 from collections.abc import Iterable, Iterator
 
-from ..background import Stop
 from ..model import Call, Quota, Reading, Source, Tooling
 
-__all__ = ["HarnessAdapter", "QuotaAdapter"]
+__all__ = ["Account", "AgentStyle", "Fragment", "Harness", "QuotaUnavailable"]
 
 # Tool calls one file may hold unanswered. An interrupted call never gets its
 # result; past this many, forget the oldest. Far above any real parallel batch.
 MAX_PENDING = 1024
+
+# Quota window groups, shortest first.
+GROUPS = ("session", "weekly", "monthly")
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -39,7 +42,7 @@ class Fragment:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class AgentStyle:
-    """How a screen shows one agent. Plain data: adapters draw nothing."""
+    """How a screen shows one agent. Plain data: agents draw nothing."""
 
     label: str
     color: str
@@ -52,10 +55,10 @@ class AgentStyle:
     optional: bool = False
 
 
-class HarnessAdapter[Carry](typing.Protocol):
+class Harness[T](typing.Protocol):
     """Finds and parses one agent's transcripts.
 
-    ``Carry`` is what the parser must remember between two reads of one file.
+    ``T`` is what the parser must remember between two reads of one file.
     """
 
     @property
@@ -68,17 +71,17 @@ class HarnessAdapter[Carry](typing.Protocol):
         """The transcripts changed since ``horizon``."""
         ...
 
-    def seed(self, path: pathlib.Path) -> Carry:
+    def seed(self, path: pathlib.Path) -> T:
         """The state in which to start reading a file."""
         ...
 
-    def parse(self, lines: Iterable[str], carry: Carry) -> Fragment:
+    def parse(self, lines: Iterable[str], carry: T) -> Fragment:
         """Parse appended lines. Advances ``carry`` in place and touches nothing else."""
         ...
 
 
-class QuotaAdapter(typing.Protocol):
-    """Asks one agent's account for its quota windows."""
+class Account(typing.Protocol):
+    """Asks one agent's account for its quota. When to ask is not its concern."""
 
     @property
     def source(self) -> Source: ...
@@ -88,16 +91,21 @@ class QuotaAdapter(typing.Protocol):
         """The longest one request may take, in seconds."""
         ...
 
-    def cached(self) -> Reading | None:
-        """The last reading any process saved, at once. Pending if its values are stale."""
-        ...
+    def fetch(self, cancel: threading.Event) -> Reading | None:
+        """Ask once and return the answer, or None if this machine has no such account.
 
-    def poll(self, stop: Stop | None = None) -> Reading | None:
-        """The cached reading, or a new one if it is due and no other process is asking.
-
-        Once ``stop`` is set, end the processes this started and return.
+        Raise :class:`QuotaUnavailable` if there is no answer. Once ``cancel``
+        is set, end any process this started and raise anything, promptly.
         """
         ...
+
+
+class QuotaUnavailable(Exception):
+    """An account gave no quota data. ``retry_after`` is the wait it asked for, in seconds."""
+
+    def __init__(self, reason: str, retry_after: float = 0.0) -> None:
+        super().__init__(reason)
+        self.retry_after = retry_after
 
 
 def files_changed(
@@ -146,3 +154,8 @@ def expect_result(pending: dict[str, str], call_id: str | None, name: str | None
     pending[call_id] = name
     while len(pending) > MAX_PENDING:
         del pending[next(iter(pending))]
+
+
+def group_rank(group: str) -> int:
+    """Where a quota window group sorts: shortest first, unknown ones last."""
+    return GROUPS.index(group) if group in GROUPS else len(GROUPS)

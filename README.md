@@ -374,13 +374,16 @@ inside the function that draws, and never on a `--json` path. Code that both
 sides need belongs in the library. `tests/test_isolation.py` checks that
 `import burn` and `--json` load neither package.
 
-`burn/adapters/` holds everything specific to one agent: where its transcripts
-are, how to parse them, how to ask for its quota, and the label and color of
-its meters. To add an agent, name it in `burn.model.Source`, write its module
-there, and list its adapters in `burn/adapters/__init__.py`.
+`burn/agents/` holds everything specific to one agent, in a module of its own.
+Its `Harness` says where its transcripts are and how to parse them, and gives
+the label and color of its meters. Its `Account` asks for its quota, once;
+`QuotaService` decides when to ask and keeps the answers. To add an agent, name
+it in `burn.model.Source`, write its module, and list it in
+`burn/agents/registry.py`.
 
 ## Requirements
 
+- macOS or Linux
 - Python 3.13 or later
 - `uv`
 - A terminal that supports the live view

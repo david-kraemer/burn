@@ -63,7 +63,7 @@ import dataclasses
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 
-from .adapters import QUOTA_ADAPTERS
+from .agents import ACCOUNTS
 from .analysis import (
     Reconciliation,
     calls_sessions,
@@ -89,7 +89,7 @@ from .query import (
     targets_sessions,
 )
 from .quota import QuotaService
-from .store import MemoryStore, TranscriptStore
+from .store import MemoryStore, StoredData, TranscriptStore
 
 __all__ = [
     "BURN_SCHEMA",
@@ -114,7 +114,7 @@ BURN_SCHEMA = 2
 
 # The longest any first sample waits for quota data, from when it is asked for:
 # the slowest account's deadline, and a moment for an answer cut off there to land.
-SETTLE = max(adapter.timeout for adapter in QUOTA_ADAPTERS) + 0.5
+SETTLE = max(account.timeout for account in ACCOUNTS) + 0.5
 
 
 # ------------------------------------------------------------------- snapshots
@@ -157,11 +157,11 @@ def burn_documents(
     """
     query = Query(window=window, source=source, project=project, sessions=sessions, sort=sort)
     store, settle = MemoryStore(), SETTLE
-    with QuotaService(QUOTA_ADAPTERS, remote=remote) as quotas:
+    with QuotaService(remote=remote) as quotas:
         while True:
-            due = time.monotonic() + interval
             snapshot = snapshot_sampled(store, quotas, window, settle=settle)
             settle = 0.0
+            due = time.monotonic() + interval
             yield burn_document(snapshot, query)
             time.sleep(max(0.0, due - time.monotonic()))
 
@@ -332,7 +332,7 @@ def burn_verify_document(found: Iterable[Reconciliation], at: float) -> dict:
 
 def snapshot_read(window: int, *, remote: bool = False) -> Snapshot:
     """One snapshot, for a caller that needs no second. ``remote`` waits for quota data."""
-    with QuotaService(QUOTA_ADAPTERS, remote=remote) as quotas:
+    with QuotaService(remote=remote) as quotas:
         return snapshot_sampled(MemoryStore(), quotas, window, settle=SETTLE)
 
 
@@ -346,9 +346,15 @@ def snapshot_sampled(
     """
     deadline = time.monotonic() + settle
     quotas.poll()
+    stored = transcripts_read(store, window)
+    return stored.snapshot(quotas.poll(settle=max(0.0, deadline - time.monotonic())))
+
+
+def transcripts_read(store: TranscriptStore, window: int) -> StoredData:
+    """Read what is new and solve the billing rates, so that pricing it never scans."""
     stored = store.sync(window)
     rates_warm()
-    return stored.snapshot(quotas.poll(settle=max(0.0, deadline - time.monotonic())))
+    return stored
 
 
 # -------------------------------------------------------------------- internals

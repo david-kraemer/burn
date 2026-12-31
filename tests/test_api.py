@@ -20,8 +20,8 @@ from burn import (
     Spend,
     Usage,
 )
-from burn.adapters.claude import ClaudeHarness
-from burn.store import MemoryStore, _tail
+from burn.agents import ClaudeHarness
+from burn.store import MemoryStore
 
 # The command and what it draws with: parts of the package that `import burn` leaves out.
 PROGRAM = {"burn.__main__", "burn.cli", "burn.tui"}
@@ -296,13 +296,13 @@ def record(message_id, session="11111111-2222-3333"):
 
 @pytest.fixture
 def tree(monkeypatch, tmp_path):
-    """An empty Claude tree and a log of every (file, offset) a store reads from."""
+    """An empty Claude tree, and a log of how many lines of a file each read parsed."""
     root = tmp_path / "claude"
     monkeypatch.setattr("burn.store.HARNESSES", (ClaudeHarness(root),))
-    reads = []
+    reads, parse = [], ClaudeHarness.parse
     monkeypatch.setattr(
-        "burn.store._tail",
-        lambda path, offset: reads.append((path.name, offset)) or _tail(path, offset),
+        ClaudeHarness, "parse",
+        lambda self, lines, carry: reads.append(len(lines)) or parse(self, lines, carry),
     )
     path = root / "-proj" / "s.jsonl"
     path.parent.mkdir(parents=True)
@@ -370,8 +370,7 @@ def test_documents_read_only_what_was_appended(tree):
     stream.close()
     assert len(first["sessions"]) == 1
     assert len(second["sessions"]) == 2
-    offsets = [offset for name, offset in reads if name == "s.jsonl"]
-    assert offsets[0] == 0 and offsets[-1] > 0, "the second read must resume, not re-parse"
+    assert reads == [1, 1], "the second read must resume, not re-parse"
 
 
 # ----------------------------------------------------------------- quota and time
@@ -385,15 +384,12 @@ def asked(monkeypatch):
     class Account:
         source, timeout = Source.CLAUDE, 5.0
 
-        def cached(self):
-            return None
-
-        def poll(self, stop=None):
+        def fetch(self, cancel):
             polls.append(time.monotonic())
             time.sleep(0.3)
-            return Reading(at=1.0)
+            return Reading(at=time.time())
 
-    monkeypatch.setattr(burn.api, "QUOTA_ADAPTERS", (Account(),))
+    monkeypatch.setattr("burn.quota.ACCOUNTS", (Account(),))
     return polls
 
 
@@ -443,9 +439,19 @@ def test_documents_wait_for_quota_only_on_the_first_sample(tree, monkeypatch):
     assert waits == [burn.api.SETTLE, 0.0, 0.0]
 
 
+def test_a_slow_first_document_does_not_cut_the_next_interval_short(tree, asked):
+    """The quota wait can be longer than the interval."""
+    stream = burn.burn_documents(60, interval=0.2)
+    assert next(stream)["quotas"]
+    started = time.monotonic()
+    next(stream)
+    stream.close()
+    assert time.monotonic() - started >= 0.18
+
+
 def test_the_wait_outlasts_every_accounts_deadline():
     """An answer cut off at its deadline, such as windows without credits, still counts."""
-    assert all(adapter.timeout < burn.api.SETTLE for adapter in burn.QUOTA_ADAPTERS)
+    assert all(account.timeout < burn.api.SETTLE for account in burn.ACCOUNTS)
 
 
 # ---------------------------------------------------------------- public surface
@@ -458,6 +464,9 @@ def exported(package):
         if info.name in PROGRAM:
             continue
         module = importlib.import_module(info.name)
+        if info.ispkg:  # Its __init__ only gathers what its own modules export.
+            names |= exported(module)
+            continue
         assert "__all__" in vars(module), f"{info.name} defines no __all__"
         names |= set(module.__all__)
     return names

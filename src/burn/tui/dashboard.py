@@ -8,8 +8,7 @@ from rich.console import Group, RenderableType
 from rich.table import Table
 from rich.text import Text
 
-from ..adapters import HARNESSES
-from ..adapters.base import AgentStyle
+from ..agents import HARNESSES, AgentStyle
 from ..analysis import call_dollars, calls_block, calls_lanes, spend_projected
 from ..model import BLOCK, Credits, Quota, Reading, Row, Snapshot, Source, Spend
 from ..text import seconds_span

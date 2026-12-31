@@ -1,6 +1,6 @@
 """Token burn, as data. The terminal interface is :mod:`burn.tui`, imported only to draw."""
 
-from .adapters import *
+from .agents import *
 from .analysis import *
 from .api import *
 from .background import *

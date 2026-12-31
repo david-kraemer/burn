@@ -1,6 +1,7 @@
 """Transcript records as each agent writes them."""
 
 import json
+import pathlib
 import time
 
 
@@ -92,3 +93,14 @@ def brain_step(**fields):
     """An Antigravity step stamped now, so it falls inside any window."""
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     return {**fields, "created_at": stamp}
+
+
+def seeded(harness, session="s"):
+    """What a harness remembers at the start of a session's file."""
+    return harness.seed(pathlib.Path(session) / "a" / "b" / f"{session}.jsonl")
+
+
+def parsed(harness, records, carry=None):
+    """The fragment a harness makes of some records, written as lines."""
+    lines = [json.dumps(record) for record in records]
+    return harness.parse(lines, seeded(harness) if carry is None else carry)

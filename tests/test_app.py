@@ -17,24 +17,10 @@ import time
 import pytest
 from rich.console import Console
 
-from burn.store import MemoryStore, read_batch
+from burn.store import MemoryStore
 from burn.tui import app
-from burn.tui.app import Inbox, _split, console_monitor
+from burn.tui.app import Inbox, console_monitor
 from burn.tui.state import View
-
-
-def test_a_burst_of_input_splits_into_individual_keys():
-    assert _split("jk") == ["j", "k"]
-
-
-def test_an_arrow_escape_stays_whole():
-    assert _split("\x1b[A") == ["\x1b[A"]
-    assert _split("j\x1b[Bk") == ["j", "\x1b[B", "k"]
-
-
-def test_a_bare_escape_is_its_own_key():
-    assert _split("\x1b") == ["\x1b"]
-
 
 # ----------------------------------------------------------------------- inbox
 
@@ -55,6 +41,12 @@ def test_keys_arrive_in_order(typed):
     inbox, typist = typed
     os.write(typist, b"j\x1b[Bk")
     assert inbox.wait(5) == ["j", "\x1b[B", "k"]
+
+
+def test_a_bare_escape_is_its_own_key(typed):
+    inbox, typist = typed
+    os.write(typist, b"\x1b")
+    assert inbox.wait(5) == ["\x1b"]
 
 
 def test_a_character_split_across_reads_is_one_key(typed):
@@ -144,20 +136,44 @@ def console():
 
 
 @pytest.fixture
-def scripted(monkeypatch):
-    """Drive the loop from scripted keys over no transcripts. List the windows it reads."""
-    monkeypatch.setattr("burn.store.HARNESSES", ())
+def reads(monkeypatch):
+    """Read no transcripts. List each window read, and call ``reads.later``, if
+    set, during every read after the first."""
 
-    def drive(*keys, **view):
-        planned = []
-        plan_read = MemoryStore.plan_read
-        monkeypatch.setattr(
-            MemoryStore, "plan_read",
-            lambda self, window: planned.append(window) or plan_read(self, window),
-        )
-        monkeypatch.setattr(app, "_inbox", lambda: Keys(keys))
+    class Reads(list):
+        later = None
+
+    listed, sync = Reads(), MemoryStore.sync
+
+    def logged(store, window):
+        listed.append(window)
+        if len(listed) > 1 and listed.later:
+            listed.later()
+        return sync(store, window)
+
+    monkeypatch.setattr("burn.store.HARNESSES", ())
+    monkeypatch.setattr(MemoryStore, "sync", logged)
+    return listed
+
+
+@pytest.fixture
+def run(monkeypatch):
+    """Run the loop on scripted keys until it quits."""
+
+    def monitor(keys, **view):
+        monkeypatch.setattr(app, "_inbox", lambda: keys)
         console_monitor(View(**{"interval": 60.0, **view}), remote=False, console=console())
-        return planned
+
+    return monitor
+
+
+@pytest.fixture
+def scripted(reads, run):
+    """Press the keys given, and return the windows the loop read."""
+
+    def drive(*keys):
+        run(Keys(keys))
+        return list(reads)
 
     return drive
 
@@ -166,19 +182,10 @@ def test_the_loop_samples_then_quits_on_q(scripted):
     assert scripted("q") == [300]
 
 
-def test_the_loop_reads_again_at_each_interval(monkeypatch):
-    monkeypatch.setattr("burn.store.HARNESSES", ())
-    keys, reads = Keys(), []
-
-    def counted(plan):
-        reads.append(plan)
-        if len(reads) == 3:
-            keys.press("q")
-        return read_batch(plan)
-
-    monkeypatch.setattr(app, "read_batch", counted)
-    monkeypatch.setattr(app, "_inbox", lambda: keys)
-    console_monitor(View(interval=0.01), remote=False, console=console())
+def test_the_loop_reads_again_at_each_interval(reads, run):
+    keys = Keys()
+    reads.later = lambda: len(reads) == 3 and keys.press("q")
+    run(keys, interval=0.01)
     assert len(reads) >= 3
 
 
@@ -188,25 +195,17 @@ def test_widening_the_window_reads_at_once(scripted):
     assert scripted("+", "j", "q") == [300, 600]
 
 
-def test_a_window_changed_during_a_read_is_read_next(monkeypatch):
-    """The read in flight was planned for the old window. Finishing it settles nothing."""
-    monkeypatch.setattr("burn.store.HARNESSES", ())
-    keys, planned, release = Keys(["+"]), [], threading.Event()
+def test_a_window_changed_during_a_read_is_read_next(reads, run):
+    """The read in flight was started for the old window. Finishing it settles nothing."""
+    keys = Keys(["+"])
 
-    def held(plan):
-        planned.append(plan.span / 60)
-        if len(planned) == 1:
-            keys.press("+")
-            threading.Timer(0.1, release.set).start()
-            release.wait(5)
-        else:
-            keys.press("q")
-        return read_batch(plan)
+    def later():
+        keys.press("+" if len(reads) == 2 else "q")
+        time.sleep(0.1)  # Let the loop take the key while this read is out.
 
-    monkeypatch.setattr(app, "read_batch", held)
-    monkeypatch.setattr(app, "_inbox", lambda: keys)
-    console_monitor(View(interval=60.0), remote=False, console=console())
-    assert planned == [600, 1200]
+    reads.later = later
+    run(keys)
+    assert reads == [300, 600, 1200]
 
 
 def test_a_paused_screen_reads_nothing(scripted):
@@ -221,54 +220,36 @@ def test_the_loop_survives_keys_arriving_before_the_first_sample(scripted):
     assert scripted("j", "k", "\r", "t", "s", "/", "x", "\r", "h", "?", "q")
 
 
-def test_a_read_in_flight_does_not_block_the_quit_key(monkeypatch):
+def test_a_read_in_flight_does_not_block_the_quit_key(reads, run):
     """Only the opening sample blocks. After that, a key always wins."""
-    monkeypatch.setattr("burn.store.HARNESSES", ())
     keys, release = Keys(), threading.Event()
-
-    def stuck(plan):
-        keys.press("q")
-        release.wait(30)
-        return read_batch(plan)
-
-    monkeypatch.setattr(app, "read_batch", stuck)
-    monkeypatch.setattr(app, "_inbox", lambda: keys)
+    reads.later = lambda: keys.press("q") or release.wait(30)
     started = time.monotonic()
-    console_monitor(View(interval=0.0), remote=False, console=console())
+    run(keys, interval=0.0)
     assert time.monotonic() - started < 3
     release.set()
 
 
-def test_only_the_loop_touches_the_store(monkeypatch):
-    """The reading thread gets a plan and gives back a batch."""
-    monkeypatch.setattr("burn.store.HARNESSES", ())
-    owners, readers, keys = set(), set(), Keys()
-    for name in ("plan_read", "apply"):
-        method = getattr(MemoryStore, name)
-        monkeypatch.setattr(
-            MemoryStore, name,
-            lambda self, arg, method=method: owners.add(threading.current_thread())
-            or method(self, arg),
-        )
+def test_reads_never_overlap(reads, run):
+    """The store has one user at a time. The loop must not start a second read."""
+    keys, running, overlaps = Keys(["+"]), [], []
 
-    def reading(plan):
-        readers.add(threading.current_thread())
-        if len(readers) == 2:
-            keys.press("q")
-        return read_batch(plan)
+    def later():
+        overlaps.extend(running)
+        running.append(1)
+        keys.press("+" if len(reads) < 5 else "q")
+        time.sleep(0.05)
+        running.clear()
 
-    monkeypatch.setattr(app, "read_batch", reading)
-    monkeypatch.setattr(app, "_inbox", lambda: keys)
-    console_monitor(View(interval=0.0), remote=False, console=console())
-    assert owners == {threading.main_thread()}
-    assert readers and threading.main_thread() not in readers
+    reads.later = later
+    run(keys, interval=0.0)
+    assert len(reads) >= 5 and overlaps == []
 
 
-def test_the_loop_solves_rates_before_it_draws(monkeypatch):
+def test_the_loop_solves_rates_before_it_draws(reads, run, monkeypatch):
     """At the first frame, and off the drawing thread when a later read finds a new epoch."""
     from burn import analysis
 
-    monkeypatch.setattr("burn.store.HARNESSES", ())
     solvers, drawn, epoch, keys = [], [], [1], Keys(["+"])
     monkeypatch.setattr(
         analysis, "_solve_rates", lambda: solvers.append(threading.current_thread()) or {}
@@ -279,14 +260,12 @@ def test_the_loop_solves_rates_before_it_draws(monkeypatch):
         app, "snapshot_dashboard", lambda *args: drawn.append(len(solvers)) or draw(*args)
     )
 
-    def next_epoch(plan):
+    def later():
         epoch[0] = 2
         threading.Timer(0.2, keys.press, "q").start()
-        return read_batch(plan)
 
-    monkeypatch.setattr(app, "read_batch", next_epoch)
-    monkeypatch.setattr(app, "_inbox", lambda: keys)
-    console_monitor(View(interval=60.0), remote=False, console=console())
+    reads.later = later
+    run(keys)
     assert drawn[0] == 1, "the first frame must find rates solved"
     assert len(solvers) == 2 and solvers[1] is not threading.main_thread()
 

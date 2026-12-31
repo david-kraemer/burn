@@ -12,7 +12,7 @@ import threading
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 
-from .adapters.claude import CLAUDE_ROOT, claude_usage, transcript_records
+from .agents.claude import CLAUDE_ROOT, claude_usage, transcript_records
 from .catalog import CostSource, burn_model_spec, catalog_cost
 from .model import (
     BLOCK,

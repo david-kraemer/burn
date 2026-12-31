@@ -1,24 +1,17 @@
-"""Hold what the transcripts say, reading each file only once.
-
-Reading is split in three so that a slow read can run on another thread while
-one thread owns the store. :meth:`MemoryStore.plan_read` captures where each
-file was left. :func:`read_batch` reads from there and returns what it found; it
-sees the plan, never the store. :meth:`MemoryStore.apply` commits the batch.
-:meth:`MemoryStore.sync` does all three at once.
-"""
+"""Hold what the transcripts say, reading each file only once."""
 
 from __future__ import annotations
 
-import copy
 import dataclasses
+import os
 import pathlib
 import time
 import types
 import typing
 from collections.abc import Iterable, Mapping
 
-from .adapters import HARNESSES
-from .adapters.base import Fragment, HarnessAdapter, call_merged
+from .agents import HARNESSES, Fragment, Harness
+from .agents.base import call_merged
 from .model import Call, Reading, Snapshot, Source, Tooling
 
 __all__ = ["MemoryStore", "StoredData", "TranscriptStore"]
@@ -44,27 +37,21 @@ class StoredData:
 class TranscriptStore(typing.Protocol):
     """What keeps the transcripts' contents between reads."""
 
-    def plan_read(self, window: int) -> ReadPlan:
-        """Where to resume in each file, to cover the last ``window`` minutes."""
-        ...
-
-    def apply(self, batch: ReadBatch) -> StoredData:
-        """Commit what was read, and return everything held."""
-        ...
-
     def sync(self, window: int) -> StoredData:
         """Read what is new and return everything held: at least ``window`` minutes."""
         ...
 
 
 class MemoryStore:
-    """A :class:`TranscriptStore` in memory. One thread owns it."""
+    """A :class:`TranscriptStore` in memory.
 
-    def __init__(self, harnesses: Iterable[HarnessAdapter] | None = None) -> None:
+    Any thread may call :meth:`sync`, but only one at a time. What it returns
+    is immutable, and stays as it was through later calls.
+    """
+
+    def __init__(self, harnesses: Iterable[Harness] | None = None) -> None:
         self._harnesses = tuple(HARNESSES if harnesses is None else harnesses)
-        self._cursors: dict[pathlib.Path, Cursor] = {}
-        # When a sweep last returned each file. See _forget().
-        self._swept: dict[pathlib.Path, float] = {}
+        self._files: dict[pathlib.Path, Position] = {}
         self._calls: dict[str, Call] = {}
         self._tools: list[Tooling] = []
         # Both of the above in time order, or None once either has changed.
@@ -72,43 +59,24 @@ class MemoryStore:
         self._inline: dict[Source, Reading] = {}
         # Calls and tools older than this were forgotten; every later one is held.
         self._cutoff = 0.0
-        # Batches applied. A plan is good for the state it was made from only.
-        self._applied = 0
-
-    def plan_read(self, window: int) -> ReadPlan:
-        now = time.time()
-        span = max(window, 300) * 60
-        # A wider window reaches calls already forgotten, in files whose offsets
-        # have moved past them. Read every file again from the start.
-        rewind = now - span < self._cutoff
-        return ReadPlan(
-            at=now,
-            span=span,
-            rewind=rewind,
-            harnesses=self._harnesses,
-            cursors=types.MappingProxyType({} if rewind else dict(self._cursors)),
-            after=self._applied,
-        )
-
-    def apply(self, batch: ReadBatch) -> StoredData:
-        plan = batch.plan
-        if plan.after != self._applied:
-            raise ValueError("another batch was applied since this read was planned")
-        self._applied += 1
-        if plan.rewind:
-            self._rewind()
-        for path in batch.swept:
-            self._swept[path] = plan.at
-        for read in batch.reads:
-            self._cursors[read.path] = read.cursor
-            self._absorb(read.source, read.fragment)
-        # Retain double the window, so one widen ("+") needs no re-read.
-        self._forget(plan.at - plan.span * 2)
-        calls, tools = self._in_order()
-        return StoredData(plan.at, calls, tools, types.MappingProxyType(dict(self._inline)))
 
     def sync(self, window: int) -> StoredData:
-        return self.apply(read_batch(self.plan_read(window)))
+        now = time.time()
+        span = max(window, 300) * 60
+        if now - span < self._cutoff:
+            self._rewind()
+        for harness in self._harnesses:
+            for path in harness.discover(now - span - 3600):
+                if path not in self._files:
+                    self._files[path] = Position(harness.seed(path))
+                position = self._files[path]
+                position.swept_at = now
+                if lines := _appended_lines(path, position, harness):
+                    self._absorb(harness.source, harness.parse(lines, position.carry))
+        # Retain double the window, so one widen ("+") needs no re-read.
+        self._forget(now - span * 2)
+        calls, tools = self._in_order()
+        return StoredData(now, calls, tools, types.MappingProxyType(dict(self._inline)))
 
     def _in_order(self) -> tuple[tuple[Call, ...], tuple[Tooling, ...]]:
         """Return held calls and tools by time. Sort only after a change."""
@@ -144,124 +112,55 @@ class MemoryStore:
         tools = [t for t in self._tools if t.at >= cutoff]
         if len(calls) < len(self._calls) or len(tools) < len(self._tools):
             self._calls, self._tools, self._ordered = calls, tools, None
-        for path in [path for path, at in self._swept.items() if at < cutoff]:
-            del self._swept[path]
-            self._cursors.pop(path, None)
+        self._files = {path: p for path, p in self._files.items() if p.swept_at >= cutoff}
         self._cutoff = max(self._cutoff, cutoff)
 
     def _rewind(self) -> None:
-        """Drop everything read, before the batch that read each file over.
+        """Drop everything read, to read every file again from the start.
 
-        Re-reading only some files would add their retained tools twice.
+        A wider window reaches calls already forgotten, in files read past
+        them. Re-reading only some files would add their retained tools twice.
         """
-        self._cursors.clear()
-        self._swept.clear()
+        self._files.clear()
         self._calls.clear()
         self._tools.clear()
         self._ordered = None
         self._cutoff = 0.0
 
 
-# --------------------------------------------------------------------- reading
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class Cursor:
-    """How far one file has been read, and its adapter's parse state there.
-
-    The state belongs to the adapter. Copy it before parsing: another plan may
-    hold the same cursor.
-    """
-
-    offset: int
-    carry: typing.Any
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class ReadPlan:
-    """What to read, fixed when it was made. Safe to hand to another thread."""
-
-    at: float
-    span: float  # seconds the window covers
-    rewind: bool  # read every file from the start, and drop what is held
-    harnesses: tuple[HarnessAdapter, ...]
-    cursors: Mapping[pathlib.Path, Cursor]
-    after: int  # the batches applied before this plan
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class FileRead:
-    """What one file had to add, and where it was left."""
-
-    path: pathlib.Path
-    source: Source
-    cursor: Cursor
-    fragment: Fragment
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class ReadBatch:
-    """Everything one read found. Changes nothing until a store applies it."""
-
-    plan: ReadPlan
-    swept: tuple[pathlib.Path, ...]  # Every file seen, with or without news.
-    reads: tuple[FileRead, ...]
-
-
-def read_batch(plan: ReadPlan) -> ReadBatch:
-    """Read and parse what each transcript gained since the plan's cursors."""
-    horizon = plan.at - plan.span - 3600
-    seen = [(harness, path) for harness in plan.harnesses for path in harness.discover(horizon)]
-    found = (_appended(harness, path, plan.cursors.get(path)) for harness, path in seen)
-    return ReadBatch(
-        plan=plan,
-        swept=tuple(path for _, path in seen),
-        reads=tuple(read for read in found if read is not None),
-    )
-
-
 # -------------------------------------------------------------------- internals
 
 
-def _appended(
-    harness: HarnessAdapter, path: pathlib.Path, known: Cursor | None
-) -> FileRead | None:
-    """Read one file from its cursor. Return None if it has nothing new."""
-    rewritten = known is not None and _rewritten(path, known.offset)
-    # Start a rewritten file over with a fresh carry, so that the old content's
-    # state does not bleed into the new.
-    fresh = known is None or rewritten
-    start = Cursor(0, harness.seed(path)) if fresh else known
-    lines, offset = _tail(path, start.offset)
-    if not lines:
-        return FileRead(path, harness.source, start, Fragment()) if rewritten else None
-    carry = copy.deepcopy(start.carry)
-    fragment = harness.parse(lines, carry)
-    return FileRead(path, harness.source, Cursor(offset, carry), fragment)
+@dataclasses.dataclass(slots=True)
+class Position:
+    """How far one file has been read, and what its parser remembers there."""
+
+    carry: typing.Any  # The harness's own type. Only its parse() looks inside.
+    offset: int = 0
+    swept_at: float = 0.0  # When a sweep last returned the file. See _forget().
 
 
-def _rewritten(path: pathlib.Path, offset: int) -> bool:
-    """Whether ``path`` has shrunk below ``offset`` (rewritten or rotated)."""
+def _appended_lines(path: pathlib.Path, position: Position, harness: Harness) -> list[str]:
+    """Read the whole lines past a file's position, and move the position past them.
+
+    A file shorter than its position was rewritten or rotated. Start it over
+    with a new carry, so the old content's state does not bleed into the new.
+    """
     try:
-        return path.stat().st_size < offset
-    except OSError:
-        return False
-
-
-def _tail(path: pathlib.Path, offset: int) -> tuple[list[str], int]:
-    """Read complete lines after ``offset`` and return the new offset."""
-    try:
-        # A file that shrinks after the _rewritten() check waits for the next read.
-        if path.stat().st_size <= offset:
-            return [], offset
         with path.open("rb") as handle:
-            handle.seek(offset)
+            size = os.fstat(handle.fileno()).st_size
+            if size < position.offset:
+                position.offset, position.carry = 0, harness.seed(path)
+            if size == position.offset:
+                return []
+            handle.seek(position.offset)
             blob = handle.read()
     except OSError:
-        return [], offset
+        return []
     end = blob.rfind(b"\n")
     if end < 0:  # Wait for the rest of a partial line.
-        return [], offset
+        return []
+    position.offset += end + 1
     # Split on "\n" only: str.splitlines() also breaks on other separators
     # legal inside a JSON string, which would corrupt a record containing one.
-    return blob[:end].decode("utf-8", "replace").split("\n"), offset + end + 1
+    return blob[:end].decode("utf-8", "replace").split("\n")

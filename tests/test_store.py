@@ -3,16 +3,14 @@
 import copy
 import json
 import os
-import threading
 import time
 
 import pytest
 
-from burn.adapters.antigravity import AntigravityHarness
-from burn.adapters.claude import ClaudeHarness
-from burn.adapters.codex import CodexHarness
+from burn.agents import AntigravityHarness, ClaudeHarness, CodexHarness
+from burn.background import run_detached
 from burn.model import Quota, Reading, Source
-from burn.store import MemoryStore, StoredData, _tail, read_batch
+from burn.store import MemoryStore, StoredData
 from transcripts import (
     ag_plan,
     ag_result,
@@ -25,25 +23,6 @@ from transcripts import (
     recent,
     stamped,
 )
-
-
-def test_tail_returns_only_whole_lines_and_resumes_where_it_stopped(tmp_path):
-    path = tmp_path / "t.jsonl"
-    path.write_text("one\ntwo\npar")
-    lines, offset = _tail(path, 0)
-    assert lines == ["one", "two"]
-
-    path.write_text("one\ntwo\npartial\n")
-    lines, offset = _tail(path, offset)
-    assert lines == ["partial"]
-
-    assert _tail(path, offset) == ([], offset)
-
-
-
-
-def test_tail_of_a_missing_file_is_silent(tmp_path):
-    assert _tail(tmp_path / "gone.jsonl", 0) == ([], 0)
 
 
 @pytest.fixture
@@ -98,15 +77,42 @@ def test_widening_past_the_retained_span_finds_the_old_calls(trees):
     assert [t.name for t in wide.tools] == ["Bash"], "a re-read must not count a tool twice"
 
 
-def test_widening_within_the_retained_span_does_not_re_read(trees, monkeypatch):
+def test_widening_within_the_retained_span_does_not_re_read(trees):
     path = trees / "-proj" / "session-one-two-three.jsonl"
     appended(path, recent())
     store = MemoryStore()
-    store.sync(300)
-    offsets = []
-    monkeypatch.setattr("burn.store._tail", lambda p, o: offsets.append(o) or _tail(p, o))
-    store.sync(600)
-    assert offsets and 0 not in offsets
+    calls = store.sync(300).calls
+    assert store.sync(600).calls is calls
+
+
+def test_a_line_is_read_once_it_is_whole(trees):
+    path = trees / "-proj" / "session-one-two-three.jsonl"
+    line = json.dumps(recent(requestId="r2")) + "\n"
+    appended(path, recent(requestId="r1"))
+    with path.open("a") as handle:
+        handle.write(line[:40])
+    store = MemoryStore()
+    assert len(store.sync(300).calls) == 1
+    with path.open("a") as handle:
+        handle.write(line[40:])
+    assert len(store.sync(300).calls) == 2
+
+
+def test_a_separator_inside_a_string_does_not_end_a_line(trees):
+    """JSON allows U+2028 in a string. str.splitlines() would break the record there."""
+    path = trees / "-proj" / "session-one-two-three.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(recent(cwd="/x/a\u2028b"), ensure_ascii=False) + "\n")
+    (call,) = MemoryStore().sync(300).calls
+    assert call.project == "a\u2028b"
+
+
+def test_a_file_that_goes_away_during_the_sweep_is_skipped(tmp_path, monkeypatch):
+    here, gone = tmp_path / "-proj" / "here.jsonl", tmp_path / "-proj" / "gone.jsonl"
+    appended(here, recent())
+    harness = ClaudeHarness(tmp_path)
+    monkeypatch.setattr(ClaudeHarness, "discover", lambda self, horizon: [gone, here])
+    assert len(MemoryStore([harness]).sync(300).calls) == 1
 
 
 # --------------------------------------------------------------- bounded memory
@@ -126,36 +132,70 @@ def clock(monkeypatch):
     return ahead
 
 
-def held(store):
-    return set(store._cursors), set(store._swept)
+@pytest.fixture
+def starts(monkeypatch):
+    """List each file a store starts to read, or starts over."""
+    started, seed = [], ClaudeHarness.seed
+    monkeypatch.setattr(
+        ClaudeHarness, "seed", lambda self, path: started.append(path) or seed(self, path)
+    )
+    return started
 
 
-def test_a_file_idle_past_the_retained_span_is_forgotten(trees, clock):
+def touched(path):
+    """Write to a file at the pretended time."""
+    appended(path, {"type": "noise"})
+    os.utime(path, (time.time(), time.time()))
+
+
+def test_a_file_idle_within_the_retained_span_is_remembered(trees, clock, starts):
     path = trees / "-proj" / "session-one-two-three.jsonl"
-    appended(path, bash("orphan"))
+    appended(path, recent())
     store = MemoryStore()
     store.sync(300)
-    assert held(store) == ({path}, {path})
     clock(9)  # Out of the sweep's reach, inside the retained ten hours.
     store.sync(300)
-    assert held(store) == ({path}, {path})
+    touched(path)
+    store.sync(300)
+    assert starts == [path]
+
+
+def test_a_file_that_keeps_growing_is_never_started_over(trees, clock, starts):
+    path = trees / "-proj" / "session-one-two-three.jsonl"
+    store = MemoryStore()
+    for hours in range(0, 24, 4):
+        clock(hours)
+        touched(path)
+        store.sync(300)
+    assert starts == [path]
+
+
+def test_a_file_idle_past_the_retained_span_is_forgotten(trees, clock, starts):
+    path = trees / "-proj" / "session-one-two-three.jsonl"
+    appended(path, recent())
+    store = MemoryStore()
+    store.sync(300)
     clock(11)
     store.sync(300)
-    assert held(store) == (set(), set())
+    touched(path)
+    assert store.sync(300).calls == ()
+    assert starts == [path, path]
 
 
-def test_a_deleted_file_is_forgotten(trees, clock):
+def test_a_deleted_file_is_forgotten(trees, clock, starts):
     path = trees / "-proj" / "session-one-two-three.jsonl"
     appended(path, recent())
     store = MemoryStore()
     store.sync(300)
     path.unlink()
     clock(11)
+    assert store.sync(300).calls == ()
+    touched(path)
     store.sync(300)
-    assert held(store) == (set(), set())
+    assert starts == [path, path]
 
 
-def test_a_backdated_file_with_live_calls_is_not_counted_twice(trees):
+def test_a_backdated_file_with_live_calls_is_not_counted_twice(trees, starts):
     """An old mtime does not prove old records: rsync and cp -p set it freely."""
     path = trees / "-proj" / "session-one-two-three.jsonl"
     appended(path, bash("t1"), bash_result("t1"))
@@ -163,23 +203,23 @@ def test_a_backdated_file_with_live_calls_is_not_counted_twice(trees):
     store.sync(300)
     os.utime(path, (0, 0))
     store.sync(300)
-    assert path in store._cursors
     appended(path, bash_result("unknown"))
     assert len(store.sync(300).tools) == 1
+    assert starts == [path]
 
 
-def test_a_forgotten_file_that_grows_again_counts_only_what_is_new(trees, clock):
+def test_a_forgotten_file_that_grows_again_counts_only_what_is_new(trees, clock, starts):
     path = trees / "-proj" / "session-one-two-three.jsonl"
     appended(path, claude_assistant(timestamp=stamped(0), requestId="old"))
     store = MemoryStore()
     store.sync(300)
     clock(11)
     store.sync(300)
-    assert path not in store._cursors
-    appended(path, claude_assistant(timestamp=stamped(-11 * HOUR), requestId="new"))
-    os.utime(path, (time.time() + 11 * HOUR,) * 2)
+    appended(path, claude_assistant(timestamp=stamped(0), requestId="new"))
+    os.utime(path, (time.time(), time.time()))
     (call,) = store.sync(300).calls
-    assert call.at > time.time() + 10 * HOUR
+    assert call.at > time.time() - HOUR
+    assert starts == [path, path]
 
 
 def test_an_idle_tick_reuses_the_sorted_records(trees):
@@ -283,68 +323,28 @@ def test_a_snapshot_lists_quotas_in_agent_order():
     assert drawn.at == 5.0
 
 
-# --------------------------------------------------------- plan, read, and apply
+# ------------------------------------------------------------- repeated reads
 
 
-def state(store):
-    """Everything a store holds, copied."""
-    held = {k: v for k, v in vars(store).items() if k != "_harnesses"}
-    return copy.deepcopy(held)
+def test_what_a_sync_returned_does_not_change(trees):
+    """One thread may still draw it while another runs the next sync."""
+    path = trees / "-proj" / "session-one-two-three.jsonl"
+    appended(path, bash("t1"), bash_result("t1"))
+    store = MemoryStore()
+    first = store.sync(300)
+    before = copy.deepcopy((first.calls, first.tools, dict(first.inline_quotas)))
+    appended(path, bash("t2"), bash_result("t2"), recent(requestId="r9"))
+    assert len(store.sync(300).tools) == 2
+    assert (first.calls, first.tools, dict(first.inline_quotas)) == before
 
 
-def test_reading_changes_nothing_until_it_is_applied(trees):
-    """The reader may be another thread, or abandoned when the user quits."""
+def test_syncs_may_move_between_threads(trees):
     path = trees / "-proj" / "session-one-two-three.jsonl"
     appended(path, bash("t1"))
     store = MemoryStore()
     store.sync(300)
-    before = state(store)
-    appended(path, bash_result("t1"), bash("t2"))
-    plan = store.plan_read(300)
-    first, second = read_batch(plan), read_batch(plan)
-    assert state(store) == before
-    assert first == second, "a plan reads the same however often it is carried out"
-    assert plan.cursors[path].carry.pending == {"t1": "Bash"}, "the plan's own state is intact"
-    assert [t.name for t in store.apply(first).tools] == ["Bash"]
-    assert store._cursors[path].carry.pending == {"t2": "Bash"}
-
-
-def test_a_read_on_another_thread_can_race_with_the_owner(trees):
-    """The reader has no reference to the store, so nothing the owner does reaches it."""
-    path = trees / "-proj" / "session-one-two-three.jsonl"
-    appended(path, *(recent(requestId=f"r{n}") for n in range(200)))
-    store = MemoryStore()
-    plan = store.plan_read(300)
-    found = []
-    reader = threading.Thread(target=lambda: found.append(read_batch(plan)))
-    reader.start()
-    owned = store.sync(300)
-    reader.join(10)
-    assert len(owned.calls) == 200
-    with pytest.raises(ValueError, match="another batch"):
-        store.apply(found[0])
-
-
-def test_a_batch_cannot_be_applied_twice(trees):
-    """Its tool results would be counted twice."""
-    appended(trees / "-proj" / "s.jsonl", bash("t1"), bash_result("t1"))
-    store = MemoryStore()
-    batch = read_batch(store.plan_read(300))
-    assert len(store.apply(batch).tools) == 1
-    with pytest.raises(ValueError):
-        store.apply(batch)
-    assert len(store.sync(300).tools) == 1
-
-
-def test_planning_a_wider_read_keeps_what_is_held_until_it_lands(trees):
-    path = trees / "-proj" / "session-one-two-three.jsonl"
-    appended(path, claude_assistant(timestamp=stamped(2 * 86400), requestId="old"), recent())
-    store = MemoryStore()
-    store.sync(60)
-    plan = store.plan_read(4 * 1440)
-    assert plan.rewind and plan.cursors == {}
-    assert path in store._cursors and len(store._calls) == 1
-    assert len(store.apply(read_batch(plan)).calls) == 2
+    appended(path, bash_result("t1"))
+    assert [t.name for t in run_detached(lambda: store.sync(300)).result(10).tools] == ["Bash"]
 
 
 def test_a_rewritten_file_starts_over_with_a_fresh_carry(trees):

@@ -1,4 +1,5 @@
 import json
+import urllib.error
 
 import pytest
 
@@ -61,15 +62,11 @@ def free_rates(monkeypatch, tmp_path):
 
 @pytest.fixture(autouse=True)
 def offline(monkeypatch, tmp_path):
-    """Prevent tests from accessing the usage endpoint, ``agy``, or a quota cache.
+    """No test asks a real account, or reads or writes the real quota cache."""
 
-    Stub each adapter's ``_reported``, not the token lookup or the subprocess.
-    Their tests stub what is below them.
-    """
-    from burn import quota
-    from burn.adapters import antigravity, claude
+    def refuse(*args, **kwargs):
+        raise urllib.error.URLError("the tests are offline")
 
-    monkeypatch.setattr(claude, "_reported", lambda *args: quota.Response())
-    monkeypatch.setattr(antigravity, "_reported", lambda *args: quota.Response())
-    monkeypatch.setattr(claude, "CACHE", tmp_path / "quota.json")
-    monkeypatch.setattr(antigravity, "AG_CACHE", tmp_path / "quota-ag.json")
+    monkeypatch.setattr("burn.quota.ACCOUNTS", ())
+    monkeypatch.setattr("burn.quota.CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr("urllib.request.urlopen", refuse)

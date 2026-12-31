@@ -12,7 +12,7 @@ from ..model import Call, Quota, Source, Tooling, Usage
 from ..text import id_short, iso_epoch, seconds_span
 from .base import AgentStyle, Fragment, expect_result, files_changed, lines_records
 
-__all__ = []
+__all__ = ["CodexHarness"]
 
 CODEX_ROOT = pathlib.Path.home() / ".codex" / "sessions"
 
@@ -51,45 +51,40 @@ class CodexHarness:
         return Carry(session=id_short(path.stem[-36:]))
 
     def parse(self, lines: Iterable[str], carry: Carry) -> Fragment:
-        return _parsed(lines_records(lines), carry)
+        calls: list[tuple[str, Call]] = []
+        tools: list[Tooling] = []
+        limits: tuple[Quota, ...] = ()
+        limits_at = 0.0
+
+        for record in lines_records(lines):
+            payload = record.get("payload") or {}
+            at = iso_epoch(record.get("timestamp")) or 0.0
+            match record.get("type"):
+                case "session_meta":
+                    # Ignore session_id here: a sub-agent's rollout file reports
+                    # its *parent's* thread id, which would corrupt attribution.
+                    # seed() took carry.session from the filename.
+                    carry.project = pathlib.Path(payload.get("cwd") or carry.project).name
+                case "turn_context":
+                    carry.model = payload.get("model") or carry.model
+                    carry.project = pathlib.Path(payload.get("cwd") or carry.project).name
+                case "response_item":
+                    tools.extend(_results(payload, at, carry))
+                case "event_msg":
+                    if payload.get("type") == "user_message":
+                        carry.prompt = payload.get("message") or carry.prompt
+                    elif payload.get("type") == "token_count":
+                        stamp = record.get("timestamp") or ""
+                        # An event may name no window. It says nothing new, so it
+                        # must not replace one that does.
+                        if at > limits_at and (found := _limits(payload.get("rate_limits") or {})):
+                            limits, limits_at = found, at
+                        if entry := _call(payload, at, stamp, carry):
+                            calls.append(entry)
+        return Fragment(calls=tuple(calls), tools=tuple(tools), limits=limits, limits_at=limits_at)
 
 
 # -------------------------------------------------------------------- internals
-
-
-def _parsed(records: Iterable[dict], carry: Carry) -> Fragment:
-    """Parse Codex ``token_count`` events."""
-    calls: list[tuple[str, Call]] = []
-    tools: list[Tooling] = []
-    limits: tuple[Quota, ...] = ()
-    limits_at = 0.0
-
-    for record in records:
-        payload = record.get("payload") or {}
-        at = iso_epoch(record.get("timestamp")) or 0.0
-        match record.get("type"):
-            case "session_meta":
-                # Ignore session_id here: a sub-agent's rollout file reports
-                # its *parent's* thread id, which would corrupt attribution.
-                # seed() took carry.session from the filename.
-                carry.project = pathlib.Path(payload.get("cwd") or carry.project).name
-            case "turn_context":
-                carry.model = payload.get("model") or carry.model
-                carry.project = pathlib.Path(payload.get("cwd") or carry.project).name
-            case "response_item":
-                tools.extend(_results(payload, at, carry))
-            case "event_msg":
-                if payload.get("type") == "user_message":
-                    carry.prompt = payload.get("message") or carry.prompt
-                elif payload.get("type") == "token_count":
-                    stamp = record.get("timestamp") or ""
-                    # An event may name no window. It says nothing new, so it
-                    # must not replace one that does.
-                    if at > limits_at and (found := _limits(payload.get("rate_limits") or {})):
-                        limits, limits_at = found, at
-                    if entry := _call(payload, at, stamp, carry):
-                        calls.append(entry)
-    return Fragment(calls=tuple(calls), tools=tuple(tools), limits=limits, limits_at=limits_at)
 
 
 def _results(payload: dict, at: float, carry: Carry) -> Iterator[Tooling]:
