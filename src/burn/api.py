@@ -45,6 +45,7 @@ import dataclasses
 import time
 from collections.abc import AsyncIterator
 
+from .analysis import rates_ready
 from .ingest import Tailer
 from .model import Reading, Snapshot
 from .quota import AG_QUOTA_TIMEOUT, QUOTA_TIMEOUT
@@ -69,6 +70,7 @@ async def burn_latest(
     tailer = Tailer(remote=remote)
     try:
         snapshot = await tailer.sample(window, settle=SETTLE if remote else 0.0)
+        await rates_ready()
     finally:
         tailer.close()
     return burn_document(snapshot, View(window=window, source=source, sort=sort))
@@ -95,6 +97,7 @@ async def burn_documents(
         while True:
             due = time.monotonic() + interval
             snapshot = await tailer.sample(window, settle=settle)
+            await rates_ready()
             settle = 0.0
             yield burn_document(snapshot, view)
             await asyncio.sleep(max(0.0, due - time.monotonic()))

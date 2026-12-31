@@ -22,6 +22,7 @@ from collections.abc import AsyncIterator
 from rich.console import Console
 from rich.live import Live
 
+from .analysis import rates_ready
 from .dashboard import snapshot_dashboard
 from .ingest import Tailer
 from .keys import key_apply
@@ -40,7 +41,7 @@ async def console_monitor(console: Console, view: View, remote: bool = True) -> 
         # Sample before the alternate screen so the first frame isn't empty.
         # Do not wait for quota data. Use the cached window shape for meter
         # height. Add the values after the request completes.
-        snapshot = await tailer.sample(view.window)
+        snapshot = await _sampled(tailer, view.window)
         with Live(console=console, screen=True, auto_refresh=False) as live:
             sampling: asyncio.Task[Snapshot] | None = None
             waiting: asyncio.Task[str] | None = None
@@ -52,7 +53,7 @@ async def console_monitor(console: Console, view: View, remote: bool = True) -> 
                     live.update(frame, refresh=True)
                     now = time.monotonic()
                     if sampling is None and not view.paused and (resample_now or now >= due):
-                        sampling = asyncio.create_task(tailer.sample(view.window))
+                        sampling = asyncio.create_task(_sampled(tailer, view.window))
                         resample_now = False
                     if waiting is None:
                         waiting = asyncio.create_task(pressed.get())
@@ -91,6 +92,13 @@ async def console_monitor(console: Console, view: View, remote: bool = True) -> 
 
 
 # -------------------------------------------------------------------- internals
+
+
+async def _sampled(tailer: Tailer, window: int) -> Snapshot:
+    """Return a snapshot whose billing rates are solved, so drawing it never scans."""
+    snapshot = await tailer.sample(window)
+    await rates_ready()
+    return snapshot
 
 
 @contextlib.asynccontextmanager

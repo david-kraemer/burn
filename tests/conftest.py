@@ -53,11 +53,10 @@ def free_rates(monkeypatch, tmp_path):
     """Keep every test off the real billing cache and the real transcript tree."""
     from burn import analysis
 
-    analysis._rates_within.cache_clear()
+    # Restored on teardown, so no test's rates reach the next.
+    monkeypatch.setattr(analysis, "_solved", None)
     monkeypatch.setattr(analysis, "RATES_CACHE", tmp_path / "rates.json")
     monkeypatch.setattr(analysis, "CLAUDE_ROOT", tmp_path / "empty")
-    yield
-    analysis._rates_within.cache_clear()
 
 
 @pytest.fixture(autouse=True)

@@ -1,6 +1,7 @@
 """The interactive loop and its terminal plumbing."""
 
 import asyncio
+import threading
 
 import pytest
 from rich.console import Console
@@ -122,3 +123,39 @@ def test_a_real_sample_leaves_the_event_loop_free(monkeypatch, tmp_path):
         return ticks
 
     assert asyncio.run(race()) > 10
+
+
+def test_the_loop_solves_rates_before_it_draws(monkeypatch):
+    """At the first frame, and again when a later sample finds a new epoch."""
+    from burn import analysis, app
+
+    solvers = []
+    monkeypatch.setattr(
+        analysis, "_solve_rates", lambda: solvers.append(threading.current_thread()) or {}
+    )
+    epoch = [1]
+    monkeypatch.setattr(analysis, "_epoch", lambda: epoch[0])
+    draw = app.snapshot_dashboard
+    drawn = []
+
+    def drawing(*args):
+        drawn.append(len(solvers))
+        return draw(*args)
+
+    monkeypatch.setattr(app, "snapshot_dashboard", drawing)
+    # "+" forces a second sample; the key after it waits for that sample.
+    keys = Keys(["+"])
+    monkeypatch.setattr(app, "_keyboard", lambda: keys)
+
+    async def sample(self, window, settle=0.0):
+        if window == 600:
+            epoch[0] = 2
+            asyncio.get_running_loop().call_later(0.2, keys.queue.put_nowait, "q")
+        return app.Snapshot(at=1000.0)
+
+    monkeypatch.setattr(app.Tailer, "sample", sample)
+    console = Console(width=100, height=30, force_terminal=False, no_color=True)
+    asyncio.run(asyncio.wait_for(console_monitor(console, View(interval=60.0)), timeout=5))
+    assert drawn[0] == 1, "the first frame must find rates solved"
+    assert len(solvers) == 2
+    assert all(solver is not threading.main_thread() for solver in solvers)
