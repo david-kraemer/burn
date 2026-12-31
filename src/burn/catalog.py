@@ -48,19 +48,16 @@ class ModelSpec:
     cache_read_mult: float = 0.1
 
 
-@functools.cache
+@functools.lru_cache(maxsize=1024)
 def catalog_spec(model: str) -> ModelSpec | None:
     """The spec of a model as a transcript names it, or None if the catalog has no price for it.
 
-    A listed model wins, then its name without trailing qualifiers such as
-    ``-preview`` or ``-high``, then its family's current price.
+    A listed model wins, then its name without trailing dates and qualifiers such
+    as ``-preview`` or ``-high``, in any order, then its family's current price.
     """
     name = _normal(model)
-    while name not in _SPECS:
-        stem, _, last = name.rpartition("-")
-        if last not in _QUALIFIERS:
-            break
-        name = stem
+    while name not in _SPECS and (suffix := _SUFFIX.search(name)):
+        name = name[: suffix.start()]
     if name in _SPECS:
         return _SPECS[name]
     return next((spec for family, spec in _FAMILIES if fnmatch.fnmatchcase(name, family)), None)
@@ -72,7 +69,7 @@ def catalog_cost(call: Call) -> float | None:
     if spec is None:
         return None
     usage = call.usage
-    long_write = min(call.cache_1h, usage.cache_write)
+    long_write = max(0, min(call.cache_1h, usage.cache_write))
     units = (
         usage.input
         + spec.cache_write_5m_mult * (usage.cache_write - long_write)
@@ -86,19 +83,23 @@ def catalog_cost(call: Call) -> float | None:
 
 
 def _normal(model: str) -> str:
-    """Lowercase, without provider path, variant tag, or release date."""
-    name = model.lower().rsplit("/", 1)[-1]
+    """Lowercase, without surrounding space, provider path or variant tag."""
+    name = model.strip().lower().rsplit("/", 1)[-1]
     name = re.split(r"[:@\[]", name, maxsplit=1)[0]
-    name = re.sub(r"-(\d{8}|\d{4}-\d{2}-\d{2}|(preview|exp)-[\d-]+)$", "", name)
     # Some routers write "claude-opus-4.5" for "claude-opus-4-5".
     return name.replace(".", "-") if name.startswith("claude-") else name
 
 
-# Trailing words that name a setting or a release channel, not another price.
-# Antigravity appends the effort level, and "tiered" to Hydrogen.
-_EFFORTS = {"minimal", "low", "medium", "high", "xhigh", "max"}
-_CHANNELS = {"codex", "customtools", "exp", "latest", "preview", "thinking", "tiered"}
-_QUALIFIERS = _EFFORTS | _CHANNELS
+# One trailing part that names a release date, a release channel or a setting,
+# not another price. Antigravity appends the effort level, and "tiered" to Hydrogen.
+_SUFFIX = re.compile(
+    r"""-(
+        \d{8} | \d{4}-\d{2}-\d{2} | (preview|exp)-(\d{2}-\d{2}|\d{4})
+        | codex | customtools | exp | latest | preview | thinking | tiered
+        | minimal | low | medium | high | xhigh | max
+    )$""",
+    re.VERBOSE,
+)
 
 _CLAUDE = functools.partial(ModelSpec, 1_000_000)
 _CLAUDE_200K = functools.partial(ModelSpec, 200_000)
@@ -139,6 +140,8 @@ _SPECS = {
     "claude-mythos-5-1": _FABLE_5_1,
     "claude-fable-5": _FABLE_5,
     "claude-mythos-5": _FABLE_5,
+    # Its own model, not a preview of the Mythos 5 line. https://www.anthropic.com/glasswing
+    "claude-mythos-preview": _CLAUDE(25.0, 125.0),
     "claude-opus-5-6": _OPUS,
     "claude-opus-5-5": _OPUS,
     "claude-opus-5": _CLAUDE(5.0, 25.0),
@@ -213,7 +216,7 @@ _SPECS = {
 # entry: no figure is better than a wrong one.
 _FAMILIES = (
     ("claude-fable*", _FABLE),
-    ("claude-mythos-*", _FABLE),
+    ("claude-mythos*", _FABLE),
     ("claude-opus*", _OPUS),
     ("claude-sonnet*", _SONNET),
     ("claude-haiku*", _HAIKU),

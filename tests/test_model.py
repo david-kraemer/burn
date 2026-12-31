@@ -17,7 +17,8 @@ def test_a_call_weighs_one_hour_writes_at_their_own_price(call):
     assert call(usage=usage, cache_5m=60, cache_1h=40).weight == 10 + 75 + 80 + 5 + 10
 
 
-def test_a_malformed_one_hour_count_never_exceeds_what_was_written(call):
+def test_a_malformed_one_hour_count_stays_between_zero_and_what_was_written(call):
+    assert call(usage=Usage(cache_write=100), cache_1h=-900).weight == 125
     assert call(usage=Usage(cache_write=100), cache_1h=900).weight == 200
     assert call(usage=Usage(input=10), cache_1h=900).weight == 10
 

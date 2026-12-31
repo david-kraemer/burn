@@ -221,9 +221,10 @@ class Row:
 def usage_weight(usage: Usage, cache_1h: int) -> float:
     """Weigh usage of which ``cache_1h`` written tokens went to the one-hour cache.
 
-    ``cache_1h`` is part of ``usage.cache_write``, so a larger value is malformed.
+    ``cache_1h`` is part of ``usage.cache_write``, so a larger or negative value
+    is malformed.
     """
-    long_write = min(cache_1h, usage.cache_write)
+    long_write = max(0, min(cache_1h, usage.cache_write))
     return usage.weight + (CACHE_1H_WRITE_WEIGHT - CACHE_WRITE_WEIGHT) * long_write
 
 

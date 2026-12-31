@@ -34,10 +34,27 @@ def prices(model):
     ("gemini-3-pro-preview", "gemini-3-pro"),
     ("gemini-2.5-pro-preview-05-06", "gemini-2.5-pro"),
     ("gemini-2.5-flash-exp", "gemini-2.5-flash"),
+    ("gemini-2.5-pro-exp-0827", "gemini-2.5-pro"),
     ("gemini-4-neon-high", "gemini-4-neon"),
     ("gemini-4-hydrogen-tiered-xhigh", "gemini-4-hydrogen"),
+    ("claude-mythos-preview-20260407", "claude-mythos-preview"),
+    ("  claude-opus-4-1\n", "claude-opus-4-1"),
 ])
 def test_a_name_resolves_to_its_listed_model(model, listed):
+    assert catalog_spec(model) is _SPECS[listed]
+
+
+@pytest.mark.parametrize(("model", "listed"), [
+    ("claude-opus-4-20250514-thinking", "claude-opus-4"),
+    ("claude-opus-4-20250514-high", "claude-opus-4"),
+    ("claude-opus-4-thinking-20250514", "claude-opus-4"),
+    ("claude-3-7-sonnet-20250219-thinking", "claude-3-7-sonnet"),
+    ("gpt-5-2025-08-07-high", "gpt-5"),
+    ("gpt-5-codex-2025-08-07-xhigh", "gpt-5"),
+    ("gemini-2.5-pro-preview-05-06-thinking", "gemini-2.5-pro"),
+    ("gemini-2.5-pro-thinking-preview-05-06", "gemini-2.5-pro"),
+])
+def test_dates_and_qualifiers_peel_off_in_any_order(model, listed):
     assert catalog_spec(model) is _SPECS[listed]
 
 
@@ -53,6 +70,7 @@ def test_versions_of_one_family_keep_their_own_price():
     ("claude-sonnet-6-1-20280101", "claude-sonnet-5-6"),
     ("claude-haiku-9", "claude-haiku-5-5"),
     ("claude-opus-latest", "claude-opus-5-6"),
+    ("claude-mythos-latest", "claude-mythos-5-2"),
     ("gpt-7-sol-high", "gpt-6.2-sol"),
 ])
 def test_a_newer_release_takes_its_familys_current_price(model, current):
@@ -65,6 +83,11 @@ def test_a_newer_release_takes_its_familys_current_price(model, current):
 def test_an_unknown_model_has_no_price(model, call):
     assert catalog_spec(model) is None
     assert catalog_cost(call(model=model, usage=Usage(input=100))) is None
+
+
+def test_mythos_preview_keeps_its_own_price():
+    # The family pattern would match it once "-preview" is peeled off.
+    assert prices("claude-mythos-preview") == (25.0, 125.0)
 
 
 def test_every_spec_is_plausible():
@@ -94,6 +117,7 @@ def test_each_token_class_is_priced(call):
         (Usage(cache_write=million), million, 8.0),
         (Usage(cache_write=million), million // 4, 5.75),
         (Usage(cache_write=million), 9 * million, 8.0),  # more than was written
+        (Usage(cache_write=million), -million, 5.0),
         (Usage(), million, 0.0),
     ]:
         made = call(model="claude-opus-5-6", usage=usage, cache_1h=cache_1h)
