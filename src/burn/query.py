@@ -30,10 +30,13 @@ from .analysis import (
     rates_blended,
     snapshot_table,
 )
-from .format import id_short
 from .model import CACHE_TTL, Call, Row, Snapshot, Source, Usage, calls_compactions
+from .text import id_short
 
 __all__ = ["Query"]
+
+# Session-row fields the table can be ordered by, in the order the live view cycles.
+SORT_FIELDS = ("weight", "rate", "cost", "ctx", "cache", "think", "session")
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

@@ -13,7 +13,6 @@ import threading
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 
-from .format import id_short
 from .ingest import CLAUDE_ROOT, claude_usage, transcript_records
 from .model import (
     BLOCK,
@@ -27,6 +26,7 @@ from .model import (
     Usage,
     calls_threads,
 )
+from .text import id_short
 
 __all__ = ["Reconciliation"]
 

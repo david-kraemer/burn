@@ -1,14 +1,9 @@
+"""Token burn, as data. The terminal interface is :mod:`burn.tui`, imported only to draw."""
+
 from .analysis import *
 from .api import *
-from .app import *
-from .cli import *
-from .dashboard import *
-from .format import *
 from .ingest import *
-from .keys import *
 from .model import *
 from .query import *
 from .quota import *
-from .state import *
-from .views import *
-from .widgets import *
+from .text import *

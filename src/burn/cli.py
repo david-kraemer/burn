@@ -20,14 +20,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-import io
 import json
 import os
 import sys
 from collections.abc import Awaitable, Callable
-
-from rich.console import Console, Group, RenderableType
-from rich.text import Text
 
 from .api import (
     SETTLE,
@@ -40,56 +36,14 @@ from .api import (
     burn_verify,
     burn_waste,
 )
-from .app import console_monitor
-from .dashboard import snapshot_dashboard
 from .ingest import Tailer
-from .model import Snapshot, Source
-from .query import Query, query_snapshot, query_whole
-from .state import SORTS, View
-from .views import (
-    report_audit,
-    report_cost,
-    report_session,
-    report_tools,
-    report_turns,
-    report_waste,
-)
+from .model import Source
+from .query import SORT_FIELDS, Query
 
 __all__ = []
 
 LIVE = "live"
 VIEWS = (LIVE, "tools", "turns", "session", "cost", "waste", "verify")
-
-# Plain output: no screen to fit, so draw every row, and lines as wide as needed.
-PLAIN_WIDTH = 200
-PLAIN_HEIGHT = 10_000
-
-# One ASCII character per glyph, so rendered columns keep their alignment.
-ASCII = str.maketrans(
-    {
-        "▁": "_",
-        "▂": ".",
-        "▃": ":",
-        "▄": "~",
-        "▅": "=",
-        "▆": "+",
-        "▇": "*",
-        "█": "#",
-        "░": ".",
-        "·": "-",
-        "▸": ">",
-        "⑂": "*",
-        "▲": "^",
-        "▼": "v",
-        "▏": "|",
-        "→": ">",
-        "↑": "^",
-        "↓": "v",
-        "↵": "<",
-        "…": "~",
-        "—": "-",
-    }
-)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -99,22 +53,11 @@ def main(argv: list[str] | None = None) -> None:
     args.source = Source(args.source) if args.source else None
     if problem := _conflict(args):
         spec.error(problem)
-    view = View(
-        window=args.window,
-        interval=args.interval,
-        limit=args.limit,
-        sort=args.sort,
-        source=args.source,
-    )
     try:
         if args.json:
             asyncio.run(_follow(args) if args.follow else _dump(args))
-            return
-        # The live screen needs a terminal; piped, it prints one frame.
-        if args.view == LIVE and not args.once and not _plain_wanted(args):
-            asyncio.run(console_monitor(Console(), view, remote=not args.no_remote))
-            return
-        asyncio.run(_report(args, view))
+        else:
+            asyncio.run(_show(args))
     except KeyboardInterrupt:
         # cbreak mode leaves ISIG enabled, so Ctrl-C arrives as SIGINT, not
         # as keys.QUIT's "\x03" byte. Quit exactly as "q" would.
@@ -203,7 +146,7 @@ def _parser() -> argparse.ArgumentParser:
         default=0.0,
         help="five-hour Claude allowance in weighted tokens (accepts 40e6)",
     )
-    spec.add_argument("--sort", default="weight", choices=[field for field, _ in SORTS])
+    spec.add_argument("--sort", default="weight", choices=SORT_FIELDS)
     spec.add_argument("--once", action="store_true", help="print one live-view frame and exit")
     spec.add_argument(
         "--no-remote",
@@ -234,13 +177,23 @@ def _parser() -> argparse.ArgumentParser:
     return spec
 
 
-def _plain_wanted(args: argparse.Namespace) -> bool:
-    """Whether to print plain text: asked for, or stdout is a pipe or file."""
-    return args.plain or not sys.stdout.isatty()
+async def _show(args: argparse.Namespace) -> None:
+    """Draw the view on the terminal: the live screen until quit, or one report."""
+    # Imported here so that --json, which draws nothing, never loads Rich.
+    from .tui import View, console_monitor, render_report
 
-
-async def _report(args: argparse.Namespace, view: View) -> None:
-    """Render one snapshot and exit."""
+    view = View(
+        window=args.window,
+        interval=args.interval,
+        limit=args.limit,
+        sort=args.sort,
+        source=args.source,
+    )
+    plain = args.plain or not sys.stdout.isatty()
+    # The live screen needs a terminal; piped, it prints one frame.
+    if args.view == LIVE and not args.once and not plain:
+        await console_monitor(view, remote=not args.no_remote)
+        return
     # The live view shows quota meters. It is the only view that requests quota
     # data.
     remote = args.view == LIVE and not args.no_remote
@@ -252,27 +205,7 @@ async def _report(args: argparse.Namespace, view: View) -> None:
         snapshot = await tailer.sample(args.window, settle=settle)
     finally:
         tailer.close()
-    if _plain_wanted(args):
-        sys.stdout.write(_plain(_render(args, view, snapshot, PLAIN_HEIGHT)))
-        return
-    console = Console()
-    console.print(_render(args, view, snapshot, console.size.height))
-
-
-def _plain(renderable: RenderableType) -> str:
-    """Render as ASCII text with no escape codes and no trailing blanks."""
-    console = Console(
-        file=io.StringIO(),
-        width=PLAIN_WIDTH,
-        color_system=None,
-        force_terminal=False,
-        highlight=False,
-        emoji=False,
-    )
-    with console.capture() as captured:
-        console.print(renderable)
-    lines = captured.get().translate(ASCII).splitlines()
-    return "".join(line.rstrip() + "\n" for line in lines)
+    render_report(args.view, snapshot, _query(args), view, args.target, plain=plain)
 
 
 def _query(args: argparse.Namespace) -> Query:
@@ -319,32 +252,3 @@ async def _follow(args: argparse.Namespace) -> None:
     ):
         sys.stdout.write(json.dumps(doc, separators=(",", ":")) + "\n")
         sys.stdout.flush()
-
-
-def _render(
-    args: argparse.Namespace, view: View, snapshot: Snapshot, height: int
-) -> RenderableType:
-    """Return the requested view."""
-    if args.view == LIVE:
-        return snapshot_dashboard(snapshot, view, height)
-    if args.view == "verify":
-        return report_audit()
-    query = _query(args)
-    exact, whole = query_snapshot(query, snapshot), query_whole(query, snapshot)
-    chosen: dict[str, Callable[[], RenderableType]] = {
-        "tools": lambda: report_tools(whole, args.top),
-        "turns": lambda: report_turns(exact, args.top),
-        "session": lambda: _details(whole, args.target),
-        "cost": lambda: report_cost(exact, args.window),
-        "waste": lambda: report_waste(whole),
-    }
-    return chosen[args.view]()
-
-
-def _details(snapshot: Snapshot, targets: list[str]) -> RenderableType:
-    """One detail report per target, separated by a blank line."""
-    first, *others = targets or [None]
-    drawn = [report_session(snapshot, first)]
-    for target in others:
-        drawn += [Text(""), report_session(snapshot, target)]
-    return Group(*drawn)

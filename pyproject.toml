@@ -28,6 +28,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
 [tool.ruff.lint.per-file-ignores]
 "src/burn/__init__.py" = ["F403"]  # star-imports each submodule's __all__
+"src/burn/tui/__init__.py" = ["F403"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

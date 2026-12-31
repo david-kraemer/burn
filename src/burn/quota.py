@@ -31,8 +31,8 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
 
-from .format import iso_epoch
 from .model import Credits, Quota, Reading, Spend
+from .text import iso_epoch
 
 __all__ = []
 

@@ -239,7 +239,8 @@ burn verify --json | jq .summary
 Python programs can import the same data from the `burn` package. Public
 functions carry the `burn_` prefix and live at the top level; records keep
 their class names (`burn.Snapshot`, `burn.Query`, …). Submodules are
-implementation detail.
+implementation detail. The terminal interface is the `burn.tui` subpackage;
+neither `import burn` nor `--json` loads it or `rich`.
 
 ```python
 import asyncio
@@ -265,7 +266,7 @@ a report's lists may be; session rows are never cut).
 | --- | --- |
 | `async burn_latest(window=300, *, source=None, project=None, sessions=(), sort="weight", remote=True)` | One document. Waits up to ten seconds for quota data. |
 | `async burn_documents(window=300, *, interval=2.0, source=None, project=None, sessions=(), sort="weight", remote=True)` | An async generator of documents. Only the first waits for quota data. |
-| `burn_document(snapshot, query)` | The document for a `Snapshot` and `Query`. Also accepts a `View`. |
+| `burn_document(snapshot, query)` | The document for a `Snapshot` and `Query`. |
 | `async burn_tools(query=None)`, `burn_turns`, `burn_cost`, `burn_waste` | One report document, read from the transcripts. |
 | `async burn_session(targets, query=None)` | The report on the sessions with the given IDs or prefixes. |
 | `async burn_verify()` | The report on every closed Claude session. |

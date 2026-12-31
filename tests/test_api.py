@@ -1,7 +1,9 @@
 """The programmatic interface: the snapshot document, once and as a stream."""
 
 import asyncio
+import importlib
 import json
+import pkgutil
 import threading
 import time
 
@@ -18,9 +20,11 @@ from burn import (
     Source,
     Spend,
     Usage,
-    View,
     ingest,
 )
+
+# The command and what it draws with: parts of the package that `import burn` leaves out.
+PROGRAM = {"burn.__main__", "burn.cli", "burn.tui"}
 
 DOCUMENT_KEYS = {"schema", "at", "window_minutes", "source", "quotas", "sessions"}
 READING_KEYS = {"at", "pending", "windows", "spend", "credits"}
@@ -52,7 +56,7 @@ def reported(snapshot, call):
 
 
 def test_the_document_has_every_schema_2_field(reported):
-    doc = burn.burn_document(reported, View(window=60))
+    doc = burn.burn_document(reported, Query(window=60))
     assert doc.keys() >= DOCUMENT_KEYS
     assert doc["schema"] == 2
     assert list(doc["quotas"]) == ["cc", "cx", "ag"]
@@ -63,7 +67,7 @@ def test_the_document_has_every_schema_2_field(reported):
 
 
 def test_each_agent_keeps_its_own_kind_of_credit(reported):
-    quotas = burn.burn_document(reported, View())["quotas"]
+    quotas = burn.burn_document(reported, Query())["quotas"]
     assert quotas["cc"]["spend"] == {"used": 1.5, "cap": 10.0}
     assert quotas["cc"]["credits"] is None
     assert quotas["ag"]["credits"] == {"remaining": 40}
@@ -72,17 +76,17 @@ def test_each_agent_keeps_its_own_kind_of_credit(reported):
 
 
 def test_the_agent_filter_does_not_narrow_quota(reported):
-    doc = burn.burn_document(reported, View(source=Source.CODEX))
+    doc = burn.burn_document(reported, Query(source=Source.CODEX))
     assert list(doc["quotas"]) == ["cc", "cx", "ag"]
 
 
 def test_the_document_survives_a_json_round_trip(reported):
-    doc = burn.burn_document(reported, View())
+    doc = burn.burn_document(reported, Query())
     assert json.loads(json.dumps(doc)) == doc
 
 
 def test_reset_times_stay_raw_epochs(reported):
-    doc = burn.burn_document(reported, View())
+    doc = burn.burn_document(reported, Query())
     assert doc["quotas"]["cc"]["windows"][0]["resets_at"] == 1789797599.5
     assert doc["quotas"]["cx"]["windows"] == [{
         "name": "7d00h", "group": "weekly", "used_percent": 12.0, "resets_at": 1789797000,
@@ -94,13 +98,13 @@ def test_reset_times_stay_raw_epochs(reported):
 def test_the_document_says_how_old_its_quota_is(reported):
     import dataclasses
 
-    doc = burn.burn_document(reported, View())
+    doc = burn.burn_document(reported, Query())
     assert (doc["quotas"]["cc"]["at"], doc["quotas"]["cc"]["pending"]) == (990.0, False)
     assert doc["quotas"]["cx"]["at"] == 980.0
     pending = dataclasses.replace(reported.quotas[Source.CLAUDE], pending=True)
     stale = dataclasses.replace(reported, quotas={**reported.quotas, Source.CLAUDE: pending})
-    assert burn.burn_document(stale, View())["quotas"]["cc"]["pending"] is True
-    assert burn.burn_document(Snapshot(at=1.0), View())["quotas"] == {}
+    assert burn.burn_document(stale, Query())["quotas"]["cc"]["pending"] is True
+    assert burn.burn_document(Snapshot(at=1.0), Query())["quotas"] == {}
 
 
 def test_a_pending_document_keeps_its_windows_and_their_age(reported):
@@ -111,18 +115,13 @@ def test_a_pending_document_keeps_its_windows_and_their_age(reported):
     stale = dataclasses.replace(
         reported, at=990.0 + 3600, quotas={**reported.quotas, Source.CLAUDE: pending}
     )
-    doc = burn.burn_document(stale, View())
+    doc = burn.burn_document(stale, Query())
     assert doc["quotas"]["cc"]["pending"] is True
     assert [q["name"] for q in doc["quotas"]["cc"]["windows"]] == ["week"]
     assert doc["at"] - doc["quotas"]["cc"]["at"] == 3600
 
 
-# ------------------------------------------------------------- query and view
-
-
-def test_a_query_and_its_view_give_the_same_document(reported):
-    view = View(window=60, source=Source.CLAUDE, needle="a", sort="session", reverse=False)
-    assert burn.burn_document(reported, view) == burn.burn_document(reported, view.query)
+# ---------------------------------------------------------------------- query
 
 
 def test_the_snapshot_document_gains_no_fields(reported):
@@ -415,19 +414,31 @@ def test_documents_wait_for_quota_only_on_the_first_sample(monkeypatch):
     assert waits[0] > 0 and waits[1:] == [0.0, 0.0]
 
 
-def test_the_public_surface_is_the_top_level_namespace():
-    import importlib
-    import pkgutil
-
-    exported = set()
-    for info in pkgutil.iter_modules(burn.__path__):
-        if info.name.startswith("__"):
+def exported(package):
+    """Every name in the ``__all__`` of a package's submodules, which must each define one."""
+    names = set()
+    for info in pkgutil.iter_modules(package.__path__, f"{package.__name__}."):
+        if info.name in PROGRAM:
             continue
-        module = importlib.import_module(f"burn.{info.name}")
-        assert "__all__" in vars(module), f"burn.{info.name} defines no __all__"
-        exported |= set(module.__all__)
-    assert all(getattr(burn, name) is not None for name in exported)
-    assert all(name.startswith("burn_") for name in exported if name.islower())
+        module = importlib.import_module(info.name)
+        assert "__all__" in vars(module), f"{info.name} defines no __all__"
+        names |= set(module.__all__)
+    return names
+
+
+def test_the_public_surface_is_the_top_level_namespace():
+    names = exported(burn)
+    assert all(getattr(burn, name) is not None for name in names)
+    assert all(name.startswith("burn_") for name in names if name.islower())
+
+
+def test_the_terminal_surface_is_its_own_namespace():
+    from burn import tui
+
+    names = exported(tui)
+    assert names == {"View", "console_monitor", "render_report"}
+    assert all(getattr(tui, name) is not None for name in names)
+    assert not any(hasattr(burn, name) for name in names)
 
 
 # --------------------------------------------------------------- billing rates

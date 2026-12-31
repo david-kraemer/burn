@@ -14,8 +14,8 @@ import dataclasses
 import enum
 import time
 
-from .model import Row, Snapshot, Source
-from .query import Query, query_rows
+from ..model import Row, Snapshot, Source
+from ..query import Query, query_rows
 
 __all__ = ["View"]
 
@@ -36,6 +36,7 @@ class Panel(enum.StrEnum):
 
 
 # Sortable columns, in the order used by `s`: field name, column heading.
+# The fields are query.SORT_FIELDS, which the command line offers without loading this package.
 SORTS = (
     ("weight", "WEIGHT"),
     ("rate", "RATE"),
