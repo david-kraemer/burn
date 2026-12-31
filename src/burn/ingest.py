@@ -10,7 +10,6 @@ import pathlib
 import time
 from collections.abc import Callable, Iterable, Iterator
 
-from .analysis import rates_warm
 from .format import id_short, iso_epoch, seconds_span
 from .model import (
     FANOUT_TOOLS,
@@ -23,10 +22,10 @@ from .model import (
     Usage,
 )
 from .quota import QUOTA_TTL, ag_reading, ag_shape, quota_reading, quota_shape
-from .transcripts import CLAUDE_ROOT, claude_usage, lines_records
 
 __all__ = ["Tailer"]
 
+CLAUDE_ROOT = pathlib.Path.home() / ".claude" / "projects"
 CODEX_ROOT = pathlib.Path.home() / ".codex" / "sessions"
 AG_ROOT = pathlib.Path.home() / ".gemini" / "antigravity-cli" / "brain"
 
@@ -84,7 +83,12 @@ class Carry:
     )
 
     def expect(self, call_id: str | None, name: str | None) -> None:
-        """Hold a tool call until its result arrives. Drop the oldest past the cap."""
+        """Hold a tool call until its result arrives. Drop the oldest past the cap.
+
+        Skip a malformed call: with no id or name, no result can match it.
+        """
+        if call_id is None or not name:
+            return
         self.pending[call_id] = name
         while len(self.pending) > MAX_PENDING:
             del self.pending[next(iter(self.pending))]
@@ -117,9 +121,6 @@ class Tailer:
 
         Run parsing in a worker thread. ``settle`` sets the maximum wait for
         quota data. If the wait expires, leave the request for the next frame.
-
-        Solve the billing rates there too: drawing the snapshot needs them, and
-        a stale rates cache costs a scan of every Claude transcript.
         """
         now = time.time()
         span = max(window, 300) * 60
@@ -132,7 +133,6 @@ class Tailer:
         for path, offset, fragment in await asyncio.to_thread(self._read, now, horizon):
             self._offsets[path] = offset
             self._absorb(fragment)
-        await asyncio.to_thread(rates_warm)
         if settle and self._polling:
             await asyncio.wait(set(self._polling.values()), timeout=settle)
             self._collect()
@@ -265,6 +265,24 @@ class Tailer:
         self._cutoff = 0.0
 
 
+def claude_usage(usage: dict) -> Usage:
+    return Usage(
+        input=usage.get("input_tokens") or 0,
+        cache_write=usage.get("cache_creation_input_tokens") or 0,
+        cache_read=usage.get("cache_read_input_tokens") or 0,
+        output=usage.get("output_tokens") or 0,
+    )
+
+
+def transcript_records(path: pathlib.Path) -> Iterator[dict]:
+    """Yield every record in a file."""
+    try:
+        with path.open(errors="replace") as handle:
+            yield from _decode(handle)
+    except OSError:
+        return
+
+
 # -------------------------------------------------------------------- internals
 
 
@@ -290,7 +308,7 @@ def _parse(lines: Iterable[str], source: Source, carry: Carry) -> Fragment:
             reader = _read_antigravity
         case _:
             reader = _read_codex
-    return reader(lines_records(lines), carry)
+    return reader(_decode(lines), carry)
 
 
 def _read_claude(records: Iterable[dict], carry: Carry) -> Fragment:
@@ -579,3 +597,13 @@ def _tail(path: pathlib.Path, offset: int) -> tuple[list[str], int]:
     # Split on "\n" only: str.splitlines() also breaks on other separators
     # legal inside a JSON string, which would corrupt a record containing one.
     return blob[:end].decode("utf-8", "replace").split("\n"), offset + end + 1
+
+
+def _decode(lines: Iterable[str]) -> Iterator[dict]:
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict):
+            yield record

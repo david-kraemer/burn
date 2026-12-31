@@ -177,6 +177,20 @@ def test_the_file_is_in_the_home_directory_without_a_config_dir(monkeypatch, tmp
     assert quota._token() == "sk-home"
 
 
+@pytest.mark.parametrize("variable, name", [
+    ("CLAUDE_CONFIG_DIR", "~/other"),
+    ("BURN_CLAUDE_CREDENTIALS", "~/other/.credentials.json"),
+])
+def test_a_tilde_in_either_variable_is_the_home_directory(monkeypatch, tmp_path, variable, name):
+    linux(monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv(variable, name)
+    stored(tmp_path / "other", live("sk-other"))
+    assert quota._token() == "sk-other"
+    monkeypatch.setenv(variable, "~no-such-user/x")
+    assert quota._token() is None
+
+
 def test_a_live_keychain_token_wins_over_the_file(monkeypatch, config):
     keychain(monkeypatch, live("sk-keychain"))
     stored(config, live("sk-file"))
@@ -232,7 +246,10 @@ def test_an_unusable_named_file_does_not_fall_through(monkeypatch, tmp_path, con
     json.dumps({"claudeAiOauth": {"accessToken": "sk"}}),
     json.dumps({"claudeAiOauth": {"accessToken": "sk", "expiresAt": None}}),
     json.dumps({"claudeAiOauth": {"accessToken": "sk", "expiresAt": "soon"}}),
-    json.dumps({"claudeAiOauth": {"expiresAt": 1e15}}),
+    json.dumps({"claudeAiOauth": {"accessToken": "sk", "expiresAt": float("nan")}}),
+    json.dumps({"claudeAiOauth": {"accessToken": "sk", "expiresAt": 10**400}}),
+    *(json.dumps({"claudeAiOauth": {"accessToken": token, "expiresAt": 1e15}})
+      for token in (None, "", 7, True, ["sk"], {"sk": 1})),
 ])
 def test_a_malformed_file_gives_no_token(monkeypatch, config, document):
     linux(monkeypatch)

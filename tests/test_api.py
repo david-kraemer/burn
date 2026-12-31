@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 import time
 
 import pytest
@@ -210,3 +211,40 @@ def test_the_public_surface_is_the_top_level_namespace():
         exported |= set(module.__all__)
     assert all(getattr(burn, name) is not None for name in exported)
     assert all(name.startswith("burn_") for name in exported if name.islower())
+
+
+# --------------------------------------------------------------- billing rates
+
+
+@pytest.fixture
+def solvers(monkeypatch, reported):
+    """Sample a fixed snapshot, and list the thread of each rate solve."""
+    from burn import analysis, api
+
+    async def sample(self, window, settle=0.0):
+        return reported
+
+    threads = []
+    monkeypatch.setattr(api.Tailer, "sample", sample)
+    monkeypatch.setattr(
+        analysis, "_solve_rates",
+        lambda: threads.append(threading.current_thread()) or {"claude-opus-5": (2.0, 1)},
+    )
+    return threads
+
+
+def test_latest_solves_rates_off_the_event_loop(solvers):
+    doc = asyncio.run(burn.burn_latest(remote=False))
+    assert doc["sessions"][0]["cost"] > 0
+    assert len(solvers) == 1 and solvers[0] is not threading.main_thread()
+
+
+def test_documents_solve_rates_once_off_the_event_loop(solvers):
+    async def run():
+        stream = burn.burn_documents(interval=0.0, remote=False)
+        docs = [await anext(stream) for _ in range(3)]
+        await stream.aclose()
+        return docs
+
+    assert all(doc["sessions"][0]["cost"] > 0 for doc in asyncio.run(run()))
+    assert len(solvers) == 1 and solvers[0] is not threading.main_thread()

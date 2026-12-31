@@ -550,6 +550,17 @@ def test_unanswered_tool_calls_are_bounded_oldest_first(monkeypatch):
     assert carry.pending == {}
 
 
+def test_malformed_tool_calls_do_not_displace_real_ones(monkeypatch):
+    from burn import ingest
+
+    monkeypatch.setattr(ingest, "MAX_PENDING", 1)
+    carry = Carry()
+    carry.expect("t1", "Bash")
+    for call_id, name in ((None, "Bash"), ("t2", None), ("t3", "")):
+        carry.expect(call_id, name)
+    assert carry.pending == {"t1": "Bash"}
+
+
 def test_codex_and_antigravity_unanswered_calls_are_bounded(monkeypatch):
     from burn import ingest
 
@@ -589,24 +600,13 @@ def test_forgetting_a_call_refreshes_the_sorted_records(trees, clock):
     assert asyncio.run(tailer.sample(300)).calls == ()
 
 
-# ---------------------------------------------------------------- billing rates
-
-
-def test_a_sample_solves_rates_off_the_event_loop(trees, monkeypatch):
-    """Drawing the snapshot then finds them solved."""
+def test_sampling_does_not_solve_billing_rates(trees, monkeypatch):
+    """`burn verify` needs no rates; solving them here would scan the tree twice."""
     from burn import analysis
 
-    solvers = []
-    monkeypatch.setattr(
-        analysis, "_cached_rates",
-        lambda: solvers.append(threading.current_thread()) or {"claude-opus-5": (2.0, 1)},
-    )
+    monkeypatch.setattr(analysis, "_solve_rates", lambda: pytest.fail("solved"))
     appended(trees / "-proj" / "session-one-two-three.jsonl", recent())
-    snapshot = asyncio.run(Tailer(remote=False).sample(60))
-    assert len(solvers) == 1 and solvers[0] is not threading.main_thread()
-    (row,) = analysis.snapshot_table(snapshot)
-    assert row.cost > 0
-    assert len(solvers) == 1, "drawing must not solve again"
+    assert len(asyncio.run(Tailer(remote=False).sample(60)).calls) == 1
 
 
 # ------------------------------------------------------------------ antigravity

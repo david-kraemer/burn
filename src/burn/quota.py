@@ -258,7 +258,7 @@ def _credentials() -> Iterator[str]:
     Each store is read only if the ones before it gave no unexpired token.
     """
     if named := os.environ.get(CREDENTIALS_VARIABLE):
-        yield _file_credentials(pathlib.Path(named).expanduser())
+        yield _file_credentials(pathlib.Path(named))
         return
     if sys.platform == "darwin":
         yield _keychain_credentials()
@@ -267,10 +267,13 @@ def _credentials() -> Iterator[str]:
 
 
 def _file_credentials(path: pathlib.Path) -> str:
-    """Return a credentials file's text, or nothing if it cannot be read."""
+    """Return a credentials file's text, or nothing if it cannot be read.
+
+    ``~`` stands for the home directory. An unknown ``~user`` is a RuntimeError.
+    """
     try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, ValueError):
+        return path.expanduser().read_text(encoding="utf-8")
+    except (OSError, ValueError, RuntimeError):
         return ""
 
 
@@ -293,13 +296,14 @@ def _unexpired(document: str) -> str | None:
     """Return a credentials document's token. Return None if it is invalid or expired."""
     try:
         credentials = json.loads(document)["claudeAiOauth"]
-        # Claude Code replaces expired tokens in its own store. Do not write
-        # tokens from burn.
-        if credentials.get("expiresAt", 0) / 1000 <= time.time():
-            return None
-        return credentials.get("accessToken")
-    except (ValueError, KeyError, TypeError, AttributeError):
+        token = credentials.get("accessToken")
+        # Python's JSON accepts NaN, which is never later than now.
+        current = credentials.get("expiresAt", 0) / 1000 > time.time()
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         return None
+    # Claude Code replaces expired tokens in its own store. Do not write tokens
+    # from burn.
+    return token if current and isinstance(token, str) and token else None
 
 
 def _trust() -> ssl.SSLContext | None:
