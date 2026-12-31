@@ -13,6 +13,8 @@ from burn.analysis import (
     PROMPT,
     _cached_rates,
     _save_rates,
+    call_cost,
+    call_dollars,
     calls_attribution,
     calls_block,
     calls_lanes,
@@ -20,7 +22,8 @@ from burn.analysis import (
     calls_waste,
     snapshot_table,
 )
-from burn.model import BLOCK, Snapshot, Usage
+from burn.catalog import CostSource
+from burn.model import BLOCK, Snapshot, Source, Usage
 
 
 def growing(call, prefixes, session="s1", start=0.0, step=10.0, output=0):
@@ -292,6 +295,78 @@ def test_ready_rates_cost_no_thread(monkeypatch):
     assert analysis.rates_fresh()
     monkeypatch.setattr(analysis.asyncio, "to_thread", lambda *a: pytest.fail("dispatched"))
     asyncio.run(analysis.rates_ready())
+
+
+# ----------------------------------------------------------------------- costs
+
+
+@pytest.fixture
+def solved(monkeypatch):
+    """Claude Code's rate for one model, unlike that model's list price."""
+    monkeypatch.setattr(analysis, "rates_solved", lambda: {"claude-opus-5-6": (3.0, 7)})
+
+
+def test_claudes_own_calls_cost_their_solved_rate(call, solved):
+    made = call(model="claude-opus-5-6", usage=Usage(cache_write=1_000_000), cache_1h=1_000_000)
+    assert call_cost(made) == (pytest.approx(2.0 * 3.0), CostSource.RECONCILED)
+
+
+@pytest.mark.parametrize("source", [Source.CODEX, Source.ANTIGRAVITY])
+def test_another_agent_never_takes_claudes_solved_rate(call, tool, solved, source):
+    made = call(source=source, model="claude-opus-5-6", usage=Usage(input=1_000_000))
+    assert call_cost(made) == (pytest.approx(4.0), CostSource.ESTIMATED)
+    calls = [call(at=at, source=source, model="claude-opus-5-6", usage=Usage(cache_read=size))
+             for at, size in ((0.0, 0), (10.0, 1_000_000))]
+    (blame,) = calls_attribution(calls, [tool(5, "Read")])
+    assert blame.cost == pytest.approx(1.25 * 4.0)
+
+
+def test_estimated_attribution_uses_the_models_own_cache_prices(call, tool):
+    sizes = (0, 1_000_000, 1_000_000, 1_000_000)
+    calls = [call(at=10.0 * i, source=Source.ANTIGRAVITY, model="gemini-4-neon-high",
+                  usage=Usage(cache_read=size)) for i, size in enumerate(sizes)]
+    (blame,) = calls_attribution(calls, [tool(5, "Read")])
+    assert blame.carried == pytest.approx(1_000_000 * (1.25 + 0.1 * 2))
+    # Gemini adds nothing for the write, and reads cost 0.05 of the input price.
+    assert blame.cost == pytest.approx(3.0 * (1.0 + 0.05 * 2))
+
+
+def test_attribution_prefers_claudes_solved_rate(call, tool, solved):
+    calls = [call(at=at, model="claude-opus-5-6", usage=Usage(cache_read=size))
+             for at, size in ((0.0, 0), (10.0, 1_000_000))]
+    (blame,) = calls_attribution(calls, [tool(5, "Read")])
+    assert blame.cost == pytest.approx(1.25 * 3.0)
+
+
+def test_a_claude_model_with_no_solved_rate_is_estimated(call, solved):
+    made = call(model="claude-sonnet-5-5", usage=Usage(output=1_000_000))
+    assert call_cost(made) == (pytest.approx(10.0), CostSource.ESTIMATED)
+
+
+def test_a_model_with_no_price_has_no_cost(call, tool):
+    made = call(model="unlisted", usage=Usage(input=1_000_000))
+    assert call_cost(made) == (None, None)
+    assert call_dollars(made) == 0.0
+    calls = [call(at=at, model="unlisted", usage=Usage(cache_read=size))
+             for at, size in ((0.0, 0), (10.0, 100))]
+    assert calls_attribution(calls, [tool(5, "Read")])[0].cost == 0.0
+
+
+def test_solved_rates_price_the_sessions_they_came_from_exactly(call):
+    """Rates and call weights must share one unit, or the one-hour premium is charged twice."""
+    usage = {"input_tokens": 1000, "cache_creation_input_tokens": 50_000, "output_tokens": 2000,
+             "cache_creation": {"ephemeral_1h_input_tokens": 50_000}}
+    billed = {"inputTokens": 1000, "cacheCreationInputTokens": 50_000, "outputTokens": 2000,
+              "cacheCreationEphemeral1hInputTokens": 50_000, "costUSD": 0.444}
+    write_records(
+        analysis.CLAUDE_ROOT / "-proj" / "abc.jsonl",
+        {"type": "assistant", "requestId": "r",
+         "message": {"id": "m1", "model": "claude-opus-5-6", "usage": usage}},
+        {"type": "cost-state", "modelUsage": {"claude-opus-5-6": billed}},
+    )
+    made = call(model="claude-opus-5-6", cache_1h=50_000,
+                usage=Usage(input=1000, cache_write=50_000, output=2000))
+    assert call_cost(made) == (pytest.approx(0.444), CostSource.RECONCILED)
 
 
 # ------------------------------------------------------------------ subagents

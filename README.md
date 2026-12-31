@@ -162,7 +162,8 @@ It applies these relative weights:
 | Token type | Weight |
 | --- | ---: |
 | Input | 1.0 |
-| Cache write | 1.25 |
+| Cache write, five-minute | 1.25 |
+| Cache write, one-hour | 2.0 |
 | Cache read | 0.1 |
 | Output | 5.0 |
 
@@ -178,10 +179,13 @@ provider invoice.
 
 Claude Code records cost data when a session closes. `burn cost` uses
 sessions whose observed tokens reconcile with that data to calculate an
-effective rate for each model.
+effective rate for each model. These rates price Claude Code's calls only.
 
-Codex and Antigravity transcript records contain token counts but no cost.
-`burn` therefore reports no dollar amount for either.
+Codex and Antigravity transcripts contain token counts but no cost. `burn`
+estimates their cost, and that of Claude models with no solved rate yet, from
+the list prices in `src/burn/catalog.py`. A list price is not what a subscription
+charges, and it leaves out the higher price some models set for long prompts.
+A model with no known price shows `·`, or 0 in JSON.
 
 The Claude meter uses reported quota data if available. Values older than 15
 minutes are hidden but their rows are kept, and the first row says how old
@@ -207,8 +211,8 @@ Claude Code can bill background work absent from its transcripts. `burn
 verify` shows the difference between observed and Claude's recorded totals,
 counting subagent transcripts toward the session that started them.
 
-Codex token totals are read from its `token_count` records. The tool does not
-infer costs that Codex does not record.
+Codex token totals are read from its `token_count` records. Its costs are
+estimates at list price.
 
 ## Programmatic use
 
@@ -312,7 +316,7 @@ seconds. Percentages run from 0 to 100.
 | `sessions[].think` | int | Reasoning tokens. |
 | `sessions[].weight` | float | Weighted tokens in the window, subagents included. |
 | `sessions[].rate` | float | Weighted tokens per minute over the last five minutes. |
-| `sessions[].cost` | float | Estimated dollars. Zero for Codex and Antigravity. |
+| `sessions[].cost` | float | Estimated dollars. Zero if the model has no known price. |
 | `sessions[].calls` | int | Requests in the window. |
 | `sessions[].first`, `sessions[].last` | float | Times of the first and last request in the window. |
 | `sessions[].fanout` | bool | The session started subagents. |

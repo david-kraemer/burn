@@ -246,7 +246,9 @@ def test_cost_lists_rates_and_spend(worked, monkeypatch):
     doc = burn.burn_cost_document(worked, Query(top=1))
     assert doc["rates"] == [{"model": "m2", "dollars_per_weighted_mtok": 2.0, "samples": 7}]
     assert doc["totals"]["projects"] == 3 and len(doc["projects"]) == 1
-    assert doc["totals"]["cost"] == pytest.approx(38 * 2.0 / 1e6)
+    # m2 at its solved rate, claude-opus-5 at list price; gpt-5.6 names no listed model.
+    opus = 30 * 5 + 15 * 25 + 300 * 6.25 + 900 * 10 + 100 * 0.5
+    assert doc["totals"]["cost"] == pytest.approx((38 * 2.0 + opus) / 1e6)
 
 
 def test_waste_splits_idle_from_churn(worked):

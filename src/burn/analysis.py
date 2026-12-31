@@ -13,6 +13,7 @@ import threading
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 
+from .catalog import CostSource, catalog_cost, catalog_spec
 from .ingest import CLAUDE_ROOT, claude_usage, transcript_records
 from .model import (
     BLOCK,
@@ -22,15 +23,18 @@ from .model import (
     Call,
     Row,
     Snapshot,
+    Source,
     Tooling,
     Usage,
     calls_threads,
+    usage_weight,
 )
 from .text import id_short
 
 __all__ = ["Reconciliation"]
 
-RATES_CACHE = pathlib.Path.home() / ".cache" / "burn" / "rates.json"
+# "v2": rates.json holds rates per token weighted without the one-hour price.
+RATES_CACHE = pathlib.Path.home() / ".cache" / "burn" / "rates-v2.json"
 RATES_TTL = 86400
 
 # Held while rates are solved: concurrent misses would each scan the whole tree
@@ -134,8 +138,14 @@ class Growth:
     start: float
     end: float
     growth: float
-    carry: float
+    rereads: int  # later requests in the thread, each reading the growth from cache
+    source: Source
     model: str
+
+    @property
+    def carry(self) -> float:
+        """Weighted tokens spent on each token of growth: cached once, then re-read."""
+        return CACHE_WRITE_WEIGHT + CACHE_READ_WEIGHT * self.rereads
 
 
 def calls_attribution(calls: Iterable[Call], tooling: Iterable[Tooling]) -> list[Blame]:
@@ -146,13 +156,13 @@ def calls_attribution(calls: Iterable[Call], tooling: Iterable[Tooling]) -> list
     for session, items in calls_sessions(calls).items():
         steps = list(_growths(items))
         for step, between in zip(steps, _assign(steps, events.get(session, [])), strict=True):
-            rate = _per_token_cost(step.model)
+            cost = _carry_cost(step)
             for name, portion in _shares(between, step.growth):
                 row = totals[name]
                 row[0] += portion
                 row[1] += 1
                 row[2] += portion * step.carry
-                row[3] += portion * step.carry * rate
+                row[3] += portion * cost
 
     blamed = [Blame(name, a, int(n), c, d) for name, (a, n, c, d) in totals.items()]
     return sorted(blamed, key=lambda b: -b.carried)
@@ -262,8 +272,22 @@ def rates_solved() -> Mapping[str, tuple[float, int]]:
     return rates_warm() if held is None else held[1]
 
 
+def call_cost(call: Call) -> tuple[float | None, CostSource | None]:
+    """A request's dollars and where the figure came from, or two Nones if it has no price.
+
+    Solved rates are what Claude Code billed, so they price only its own calls:
+    another agent running the same model pays someone else.
+    """
+    if (rate := _reconciled_rate(call.source, call.model)) is not None:
+        return call.weight * rate / 1e6, CostSource.RECONCILED
+    if (estimate := catalog_cost(call)) is not None:
+        return estimate, CostSource.ESTIMATED
+    return None, None
+
+
 def call_dollars(call: Call) -> float:
-    return call.weight * _per_token_cost(call.model)
+    """A request's dollars, or zero if it has no price."""
+    return call_cost(call)[0] or 0.0
 
 
 def rates_blended() -> float:
@@ -315,11 +339,10 @@ def _growths(items: Sequence[Call]) -> Iterator[Growth]:
     """
     for strand in calls_threads(items):
         for index, (previous, call) in enumerate(itertools.pairwise(strand)):
-            # Cached once, read by each later call in this thread.
-            carry = CACHE_WRITE_WEIGHT + CACHE_READ_WEIGHT * max(len(strand) - index - 2, 0)
             growth = call.prefix - previous.prefix - previous.usage.output
             if growth > 0:
-                yield Growth(previous.at, call.at, growth, carry, call.model)
+                rereads = len(strand) - index - 2
+                yield Growth(previous.at, call.at, growth, rereads, call.source, call.model)
 
 
 def _assign(steps: Sequence[Growth], series: Sequence[Tooling]) -> list[list[Tooling]]:
@@ -381,9 +404,25 @@ def _solve_rates() -> Mapping[str, tuple[float, int]]:
     return solved
 
 
-def _per_token_cost(model: str) -> float:
-    rate, _ = rates_solved().get(model, (0.0, 0))
-    return rate / 1e6
+def _reconciled_rate(source: Source, model: str) -> float | None:
+    """Solved dollars per weighted megatoken, for Claude Code's own calls only."""
+    if source != Source.CLAUDE or model not in (solved := rates_solved()):
+        return None
+    return solved[model][0]
+
+
+def _carry_cost(step: Growth) -> float:
+    """Dollars spent on each token of growth, or zero if the model has no price.
+
+    At list price, use the model's own cache multiples. ``carry`` weighs a read
+    at 0.1 of the input price, twice what many current models charge.
+    """
+    if (rate := _reconciled_rate(step.source, step.model)) is not None:
+        return step.carry * rate / 1e6
+    if (spec := catalog_spec(step.model)) is None:
+        return 0.0
+    multiple = spec.cache_write_5m_mult + spec.cache_read_mult * step.rereads
+    return multiple * spec.input_per_mtok / 1e6
 
 
 def _cached_rates() -> Mapping[str, tuple[float, int]] | None:
@@ -420,7 +459,9 @@ def _reconcile(path: pathlib.Path) -> tuple[float, float, bool]:
     files = [path, *_subagents(path)]
     for record in itertools.chain.from_iterable(map(transcript_records, files)):
         if record.get("type") == "cost-state":
-            billed = sum(w for _, w, _ in _cost_state(record))
+            # Observed usage below is weighed the same way, without the one-hour
+            # price: this compares token counts, not dollars.
+            billed = sum(usage.weight for _, usage, _, _ in _cost_state(record))
             continue
         if record.get("type") != "assistant":
             continue
@@ -452,12 +493,16 @@ def _billed_models(path: pathlib.Path) -> Iterator[tuple[str, float, float]]:
             final = record
     if final is None:
         return
-    for model, weight, cost in _cost_state(final):
+    for model, usage, cache_1h, cost in _cost_state(final):
+        # Weigh as Call.weight does, or a rate times a call's weight would
+        # charge the one-hour premium twice.
+        weight = usage_weight(usage, cache_1h)
         if weight > 0 and cost > 0:
             yield model, weight, cost
 
 
-def _cost_state(record: dict) -> Iterator[tuple[str, float, float]]:
+def _cost_state(record: dict) -> Iterator[tuple[str, Usage, int, float]]:
+    """Each model's billed usage, its one-hour cache writes, and its dollars."""
     for model, usage in (record.get("modelUsage") or {}).items():
         billed = Usage(
             input=usage.get("inputTokens") or 0,
@@ -465,4 +510,5 @@ def _cost_state(record: dict) -> Iterator[tuple[str, float, float]]:
             cache_read=usage.get("cacheReadInputTokens") or 0,
             output=usage.get("outputTokens") or 0,
         )
-        yield model, billed.weight, usage.get("costUSD") or 0.0
+        cache_1h = usage.get("cacheCreationEphemeral1hInputTokens") or 0
+        yield model, billed, cache_1h, usage.get("costUSD") or 0.0
