@@ -73,6 +73,8 @@ Common options:
 --interval <seconds>  Refresh interval for the live view. The default is 2.
 --limit <tokens>      Set the local weighted-token allowance.
 --no-remote           Read local transcripts. Skip the quota request.
+--cached              Show the last quota data saved. Request none.
+--settle <seconds>    With --json, --once or --plain: the longest to wait for quota data.
 --once                Print one live-view frame and exit.
 --plain               Print ASCII text without colour.
 --json                Print the view as one JSON document. See "Programmatic use".
@@ -93,6 +95,14 @@ between projects. `turns`, `cost` and the session rows count only the
 requests made in the project. `tools`, `session` and `waste` keep the whole
 of each session that ran in it, because they compare each request with the
 one before.
+
+Every `burn` process saves the quota data it gets under `~/.cache/burn`, for all
+of them to use. `--cached` shows what is there and makes no request, on the live
+screen and with `--follow` as well, where it picks up what other processes save.
+A command that prints one frame or document otherwise waits for the requests it
+makes, about ten seconds at most. `--settle` sets another limit. With
+`--settle 0` it does not wait, and can exit before an answer is saved. With
+`--follow`, only the first document waits.
 
 When standard output is not a terminal, every view prints plain ASCII text
 with no colour codes, no block characters, and no trailing blanks, and the
@@ -152,7 +162,14 @@ The compact file clips tool outputs near 4 KB, so `burn` reads the full one.
 Its tool results carry no call ID: each `GENERIC` step answers the next
 unanswered tool call of the preceding `PLANNER_RESPONSE`, in order. Its
 transcripts record no working directory, so its project shows as `?`. Its
-session key is the first 12 characters of the conversation directory.
+session ID is the name of the conversation directory.
+
+Codex and Antigravity subagents have sessions of their own. Codex names the
+parent in `session_meta`; an Antigravity subagent's transcript opens with a
+message from it. `burn` reports it as `parent_session_id`.
+
+Tables shorten session IDs to 12 characters. `burn session` and `--json` give
+the whole ID, and accept any prefix of it.
 
 ## Token weight
 
@@ -185,7 +202,8 @@ Codex and Antigravity transcripts contain token counts but no cost. `burn`
 estimates their cost, and that of Claude models with no solved rate yet, from
 the list prices in `src/burn/catalog.py`. A list price is not what a subscription
 charges, and it leaves out the higher price some models set for long prompts.
-A model with no known price shows `·`, or 0 in JSON.
+A model with no known price shows `·`, or null in JSON, and adds nothing to a
+total.
 
 The Claude meter uses reported quota data if available. Values older than 15
 minutes are hidden but their rows are kept, and the first row says how old
@@ -220,7 +238,7 @@ estimates at list price.
 prints one compact document per line (JSON Lines) every `--interval` seconds,
 flushing after each. It reads transcripts incrementally and exits quietly on
 Ctrl-C or when the reader closes the pipe. `--window`, `--source`, `--sort`,
-`--project`, and `--no-remote` apply to both.
+`--project`, `--no-remote`, `--cached` and `--settle` apply to both.
 
 ```sh
 burn --json --window 60 | jq '.sessions[] | {session, weight}'
@@ -269,8 +287,8 @@ a report's lists may be; session rows are never cut).
 
 | Function | Returns |
 | --- | --- |
-| `burn_latest(window=300, *, source=None, project=None, sessions=(), sort="weight", remote=True)` | One document. Waits up to about ten seconds for quota data. |
-| `burn_documents(window=300, *, interval=2.0, source=None, project=None, sessions=(), sort="weight", remote=True)` | A generator of documents. Only the first waits for quota data. |
+| `burn_latest(window=300, *, source=None, project=None, sessions=(), sort="weight", remote=True, cached=False, settle=None)` | One document. Waits up to `settle` seconds for quota data, or about ten. |
+| `burn_documents(window=300, *, interval=2.0, source=None, project=None, sessions=(), sort="weight", remote=True, cached=False, settle=None)` | A generator of documents. Only the first waits for quota data. |
 | `burn_document(snapshot, query)` | The document for a `Snapshot` and `Query`. |
 | `burn_tools(query=None)`, `burn_turns`, `burn_cost`, `burn_waste` | One report document, read from the transcripts. |
 | `burn_session(targets, query=None)` | The report on the sessions with the given IDs or prefixes. |
@@ -279,6 +297,10 @@ a report's lists may be; session rows are never cut).
 | `burn_session_document(snapshot, targets, query=None)` | The same, for sessions. |
 | `burn_verify_document(found, at)` | The same, from `Reconciliation` records. |
 | `burn_model_spec(model)` | A model's `ModelSpec`: context window and list price. None if it has no known price. |
+
+`remote`, `cached` and `settle` are the command's `--no-remote`, `--cached` and
+`--settle`. A combination that makes no sense, or a negative `settle`, raises
+`ValueError`.
 
 To build several reports from one read, take one snapshot with
 `burn.MemoryStore().sync(window).snapshot()` and call the `_document` functions.
@@ -293,7 +315,7 @@ seconds. Percentages run from 0 to 100.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `schema` | int | Document version, currently 2. |
+| `schema` | int | Document version, currently 3. |
 | `at` | float | Sample time. |
 | `window_minutes` | int | History window of `sessions`. |
 | `source` | string or null | Agent filter: `"cc"`, `"cx"`, `"ag"`, or null for all. |
@@ -311,21 +333,36 @@ seconds. Percentages run from 0 to 100.
 | `quotas.*.credits` | object or null | Antigravity AI credits: `remaining`, an integer with no cap. |
 | `sessions` | list | One row per session and project, sorted by `--sort`, largest first. |
 | `sessions[].source` | string | `"cc"`, `"cx"`, or `"ag"`. |
-| `sessions[].session` | string | Session key: the first 12 characters of the session ID. |
+| `sessions[].session_id` | string | The whole session ID. |
+| `sessions[].session` | string | Its first 12 characters, for display. Two sessions can share them. |
+| `sessions[].parent_session_id` | string or null | The session that started this one as a subagent. Always null for Claude, which counts subagents in their parent's session. |
 | `sessions[].project` | string | Last component of the working directory. |
 | `sessions[].model` | string | Model of the main thread's latest request. |
 | `sessions[].ctx` | int | Main thread's current context, in tokens. |
 | `sessions[].cache` | float | Percent of input tokens read from cache. |
+| `sessions[].input`, `cache_write`, `cache_read`, `output` | int | Tokens of each billed kind, unweighted. `input` leaves out cached tokens. |
+| `sessions[].cache_5m`, `cache_1h` | int | The part of `cache_write` in each cache tier. Zero for Codex, which reports no tier. |
 | `sessions[].think` | int | Reasoning tokens. |
 | `sessions[].weight` | float | Weighted tokens in the window, subagents included. |
 | `sessions[].rate` | float | Weighted tokens per minute over the last five minutes. |
-| `sessions[].cost` | float | Estimated dollars. Zero if the model has no known price. |
+| `sessions[].cost` | float or null | Dollars. Leaves out requests with no known price; null if none has one. |
+| `sessions[].cost_source` | string or null | `"reconciled"`: all at rates solved from what Claude Code billed. `"estimated"`: some or all at list price, or some left out. Null if there is no cost to explain. |
 | `sessions[].calls` | int | Requests in the window. |
 | `sessions[].first`, `sessions[].last` | float | Times of the first and last request in the window. |
 | `sessions[].fanout` | bool | The session started subagents. |
 
 A session that ran in several directories has one row per project. Sum
-rows by `session` to total a session.
+rows by `session_id` to total a session.
+
+Schema 3 changed what schema 2 reported for a session and a cost:
+
+- `session_id` is the whole ID, beside the short `session`. `matched` in `burn
+  session` lists whole IDs.
+- `cost` and `premium_cost` are null, not zero, when no price is known, and
+  `cost_source` says where each figure came from.
+- `premium_cost` prices each request for the agent and model that made it. It
+  was priced for every agent at an average of Claude Code's rates.
+- `parent_session_id` and the token counts are new.
 
 Schema 2 replaced schema 1's `quota`, `quota_at`, `quota_pending`, `spend`,
 and `codex` fields with `quotas`.
@@ -336,6 +373,8 @@ Every report has `schema` and `at`. All but `verify` also have
 `window_minutes`, `source`, `project` (the filters used, or null) and
 `totals`. `totals` covers everything selected, so it can exceed the sum of a
 list that `--top` cut. Fields named as in `sessions[]` above mean the same.
+Every `cost` or `premium_cost` has a `cost_source` beside it, and every
+`session` a `session_id`.
 
 | Command | Field | Meaning |
 | --- | --- | --- |
@@ -343,9 +382,9 @@ list that `--top` cut. Fields named as in `sessions[]` above mean the same.
 | | `tools[]` | `name`, `calls`, `added`, `carried`, `cost`; largest `carried` first. |
 | `turns` | `totals` | `turns`, `calls`, `weight`, `cost`. |
 | | `turns[]` | `when`, `source`, `session`, `project`, `calls`, `weight`, `cost`, and the whole `prompt`; most expensive first. |
-| `session` | `matched` | The session keys each given ID matched; an empty list for none. |
-| | `totals` | `sessions`, `compactions`, `calls`, `first`, `last`, `weight`, `cost`, `cache`, `cache_write`, `think`, `fanout`, `models[]`. |
-| | `sessions[]` | The same usage fields for one session, with `session`, `source`, `projects`, `ctx`, `peak` (largest context), `compactions`, and `tools[]` as above; heaviest first. |
+| `session` | `matched` | The whole session IDs each given ID matched; an empty list for none. |
+| | `totals` | `sessions`, `compactions`, `calls`, `first`, `last`, `weight`, `cost`, `cache`, the six token counts, `think`, `fanout`, `models[]`. |
+| | `sessions[]` | The same usage fields for one session, with `session`, `parent_session_id`, `source`, `projects`, `ctx`, `peak` (largest context), `compactions`, and `tools[]` as above; heaviest first. |
 | | `models[]` | `model`, `calls`, `weight`, `cost`; heaviest first. |
 | `cost` | `rates[]` | `model`, `dollars_per_weighted_mtok`, `samples` (sessions it was solved from). |
 | | `totals` | `projects`, `calls`, `weight`, `cost`. |

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import contextlib
+import functools
 import os
 import sys
 import termios
@@ -35,21 +36,28 @@ __all__ = ["console_monitor"]
 CSI = "\x1b["
 
 
-def console_monitor(view: View, remote: bool = True, console: Console | None = None) -> None:
-    """Redraw on a timer or after a keypress, until the quit key."""
-    asyncio.run(_monitor(view, remote, Console() if console is None else console))
+def console_monitor(
+    view: View, remote: bool = True, console: Console | None = None, *, cached: bool = False
+) -> None:
+    """Redraw on a timer or after a keypress, until the quit key.
+
+    With ``cached``, show the quota data other processes save, and request none.
+    """
+    asyncio.run(_monitor(view, remote, Console() if console is None else console, cached))
 
 
 # -------------------------------------------------------------------- internals
 
 
-async def _monitor(view: View, remote: bool, console: Console) -> None:
-    store, quotas = MemoryStore(), QuotaService(remote=remote)
+async def _monitor(view: View, remote: bool, console: Console, cached: bool) -> None:
+    sampled = functools.partial(
+        snapshot_sampled, MemoryStore(), QuotaService(remote=remote), cached=cached
+    )
     async with _keyboard() as pressed:
         # Sample before the alternate screen so the first frame isn't empty.
         # Do not wait for quota data. Use the cached window shape for meter
         # height. Add the values after the request completes.
-        snapshot = await asyncio.to_thread(snapshot_sampled, store, quotas, view.window)
+        snapshot = await asyncio.to_thread(sampled, view.window)
         with Live(console=console, screen=True, auto_refresh=False) as live:
             sampling: asyncio.Task[Snapshot] | None = None
             waiting: asyncio.Task[str] | None = None
@@ -61,9 +69,7 @@ async def _monitor(view: View, remote: bool, console: Console) -> None:
                     live.update(frame, refresh=True)
                     now = time.monotonic()
                     if sampling is None and not view.paused and (resample_now or now >= due):
-                        sampling = asyncio.create_task(
-                            asyncio.to_thread(snapshot_sampled, store, quotas, view.window)
-                        )
+                        sampling = asyncio.create_task(asyncio.to_thread(sampled, view.window))
                         resample_now = False
                     if waiting is None:
                         waiting = asyncio.create_task(pressed.get())

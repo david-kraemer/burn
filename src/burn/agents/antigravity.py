@@ -12,6 +12,7 @@ import dataclasses
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
@@ -20,7 +21,7 @@ import typing
 from collections.abc import Iterable, Iterator
 
 from ..model import FANOUT_TOOLS, Call, Credits, Quota, Reading, Source, Tooling, Usage
-from ..text import id_short, iso_epoch
+from ..text import iso_epoch
 from .base import (
     MAX_PENDING,
     AgentStyle,
@@ -37,6 +38,9 @@ AG_ROOT = pathlib.Path.home() / ".gemini" / "antigravity-cli" / "brain"
 # The full transcript, not transcript.jsonl: that one clips tool outputs near
 # 4 KB, which would understate tool sizes.
 TRANSCRIPTS = "*/.system_generated/logs/transcript_full.jsonl"
+
+# A subagent's conversation opens with its task, as a message from its parent.
+SENDER = re.compile(r"^\[Message\] timestamp=\S+ sender=([0-9a-f-]{36}) ", re.MULTILINE)
 
 # Quota window keys, as (name, group).
 WINDOWS = {"5h": ("5h", "session"), "weekly": ("week", "weekly")}
@@ -61,7 +65,7 @@ class AntigravityHarness:
 
     def seed(self, path: pathlib.Path) -> Carry:
         # brain/<conversation>/.system_generated/logs/transcript_full.jsonl
-        return Carry(session=id_short(path.parents[2].name))
+        return Carry(session=path.parents[2].name)
 
     def parse(self, lines: Iterable[str], carry: Carry) -> Fragment:
         calls: list[tuple[str, Call]] = []
@@ -70,6 +74,9 @@ class AntigravityHarness:
         for record in lines_records(lines):
             at = iso_epoch(record.get("created_at"))
             match record.get("type"):
+                case "SYSTEM_MESSAGE" if record.get("step_index") == 0:
+                    if sender := SENDER.search(record.get("content") or ""):
+                        carry.parent = sender[1]
                 case "USER_INPUT":
                     carry.prompt = _prompt(record.get("content") or "") or carry.prompt
                     # An interrupted turn can leave calls without results. Its
@@ -101,6 +108,7 @@ class AntigravityHarness:
                         ),
                         prompt=carry.prompt,
                         fanout=any(name in FANOUT_TOOLS for name in names),
+                        parent_session_id=carry.parent,
                     )
                     calls.append((f"ag|{carry.session}|{step}", call))
                 case "GENERIC":
@@ -153,6 +161,7 @@ class Carry:
     """What one transcript's next step may refer back to."""
 
     session: str = "?"
+    parent: str | None = None
     prompt: str = ""
     # Tool names awaiting results. Results carry no call id; they follow their
     # request in order, one per call.

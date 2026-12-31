@@ -9,9 +9,9 @@ from rich.table import Table
 from rich.text import Text
 
 from ..agents import HARNESSES, AgentStyle
-from ..analysis import call_dollars, calls_block, calls_lanes, spend_projected
+from ..analysis import calls_block, calls_cost, calls_lanes, spend_projected
 from ..model import BLOCK, Credits, Quota, Reading, Row, Snapshot, Source, Spend
-from ..text import seconds_span
+from ..text import id_short, seconds_span
 from .format import (
     epoch_countdown,
     epoch_deadline,
@@ -218,7 +218,7 @@ def _local_meter(source: Source, snapshot: Snapshot, view: View) -> Text:
 
     inside = [c for c in made if c.at >= start]
     spent = sum(c.weight for c in inside)
-    money = sum(call_dollars(c) for c in inside)
+    money, _ = calls_cost(inside)
     elapsed = snapshot.at - start
     left = max(BLOCK - elapsed, 0.0)
     if view.limit:
@@ -271,7 +271,7 @@ def _sessions(shown: list[Row], view: View, now: float, at: int, offset: int) ->
             "▸" if here else " ",
             Text(row.source, style=COLORS.get(row.source, "")),
             Text(
-                row.session + ("⑂" if row.fanout else ""),
+                id_short(row.session) + ("⑂" if row.fanout else ""),
                 style="green" if now - row.first < FRESH else "",
             ),
             text_trim(row.project, 10),
@@ -317,7 +317,7 @@ def _zoom(snapshot: Snapshot, view: View, table: list[Row], at: int) -> Renderab
         tools=tuple(t for t in narrowed.tools if t.session == chosen),
     )
     if not picked.calls:
-        return Text(f"  {chosen}: no calls in this window", style="dim")
+        return Text(f"  {id_short(chosen)}: no calls in this window", style="dim")
     detail = report_tools(picked, 6) if view.panel is Panel.TOOLS else report_turns(picked, 6)
     # Keyed by session, not Row.key: attribution needs the whole call
     # sequence, spanning every project row the session tabulated into.

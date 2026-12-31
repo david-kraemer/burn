@@ -29,7 +29,13 @@ PROGRAM = {"burn.__main__", "burn.cli", "burn.tui"}
 DOCUMENT_KEYS = {"schema", "at", "window_minutes", "source", "quotas", "sessions"}
 READING_KEYS = {"at", "pending", "windows", "spend", "credits"}
 QUOTA_KEYS = {"name", "group", "used_percent", "resets_at", "scope", "active"}
-ROW_KEYS = {"session", "project", "weight", "rate", "cost", "ctx", "last"}
+IDENTITY = {"session_id", "session"}
+TOKENS = {"input", "cache_write", "cache_read", "output", "cache_5m", "cache_1h"}
+COST = {"cost", "cost_source"}
+ROW_KEYS = IDENTITY | TOKENS | COST | {
+    "parent_session_id", "source", "project", "model", "ctx", "cache", "think", "weight", "rate",
+    "calls", "first", "last", "fanout",
+}
 
 
 @pytest.fixture
@@ -55,14 +61,14 @@ def reported(snapshot, call):
     )
 
 
-def test_the_document_has_every_schema_2_field(reported):
+def test_the_document_has_every_schema_3_field(reported):
     doc = burn.burn_document(reported, Query(window=60))
     assert doc.keys() >= DOCUMENT_KEYS
-    assert doc["schema"] == 2
+    assert doc["schema"] == 3
     assert list(doc["quotas"]) == ["cc", "cx", "ag"]
     assert all(entry.keys() >= READING_KEYS for entry in doc["quotas"].values())
     assert doc["quotas"]["cc"]["windows"][0].keys() >= QUOTA_KEYS
-    assert doc["sessions"][0].keys() >= ROW_KEYS
+    assert doc["sessions"][0].keys() == ROW_KEYS
     assert doc["window_minutes"] == 60
 
 
@@ -125,7 +131,7 @@ def test_a_pending_document_keeps_its_windows_and_their_age(reported):
 
 
 def test_the_snapshot_document_gains_no_fields(reported):
-    """The live contract is fixed at schema 2; reports carry their own fields."""
+    """The live contract is fixed at schema 3; reports carry their own fields."""
     doc = burn.burn_document(reported, Query(project="p", sessions=("aaa",)))
     assert doc.keys() == DOCUMENT_KEYS
 
@@ -176,7 +182,7 @@ def test_every_report_describes_itself_and_is_plain_json(build, empty, worked):
     query = Query(window=60, source=Source.CLAUDE, project="p")
     doc = build(Snapshot(at=5.0) if empty else worked, query)
     assert doc.keys() >= HEADING | {"totals"}
-    assert (doc["schema"], doc["at"]) == (2, 5.0 if empty else 10_000.0)
+    assert (doc["schema"], doc["at"]) == (3, 5.0 if empty else 10_000.0)
     assert (doc["window_minutes"], doc["source"], doc["project"]) == (60, "cc", "p")
     assert json.loads(json.dumps(doc)) == doc
 
@@ -186,7 +192,7 @@ def test_tools_totals_cover_the_tools_that_top_cut(worked):
     cut = burn.burn_tools_document(worked, Query(top=1))
     assert len(cut["tools"]) == 1 < len(every["tools"]) == cut["totals"]["tools"]
     assert cut["totals"] == every["totals"]
-    assert every["tools"][0].keys() == {"name", "added", "calls", "carried", "cost"}
+    assert every["tools"][0].keys() == COST | {"name", "added", "calls", "carried"}
     assert every["totals"]["carried"] == sum(t["carried"] for t in every["tools"])
 
 
@@ -194,8 +200,8 @@ def test_turns_carry_their_whole_prompt(snapshot, call):
     prompt = "word " * 100
     doc = burn.burn_turns_document(snapshot(calls=[call(at=999.0, prompt=prompt)]), Query())
     (turn,) = doc["turns"]
-    assert turn.keys() == {
-        "when", "source", "session", "project", "calls", "weight", "cost", "prompt",
+    assert turn.keys() == IDENTITY | COST | {
+        "when", "source", "project", "calls", "weight", "prompt",
     }
     assert turn["prompt"] == prompt and turn["when"] == 999.0
 
@@ -257,7 +263,8 @@ def test_waste_splits_idle_from_churn(worked):
     assert (totals["idle_tokens"], totals["idle_events"], totals["churn_tokens"]) == (200, 1, 900)
     assert totals["premium_tokens"] == pytest.approx(200 * 1.15)
     assert doc["sessions"] == [{
-        "session": "aaa1", "cache_write": 1200, "cache_5m": 300, "cache_1h": 900, "resumes": 1,
+        "session_id": "aaa1", "session": "aaa1", "cache_write": 1200, "cache_5m": 300,
+        "cache_1h": 900, "resumes": 1,
     }]
 
 
@@ -267,15 +274,93 @@ def test_a_project_filter_invents_no_idle_gap(worked):
     assert burn.burn_waste_document(worked, Query(project="p"))["totals"] == whole
 
 
+def test_every_document_gives_the_whole_id_and_the_short_one(snapshot, call):
+    child, sibling, parent = (f"01a252d4-6a29-70d2-9e78-{n:012d}" for n in range(3))
+    usage = Usage(1, 2, 3, 4)
+    made = snapshot(calls=[
+        call(at=990.0, session=child, prompt="ask", usage=usage, parent_session_id=parent),
+        call(at=991.0, session=sibling, prompt="ask", usage=usage),
+    ])
+    query = Query()
+    detail = burn.burn_session_document(made, child[:12])
+    documents = {
+        "live": burn.burn_document(made, query)["sessions"],
+        "turns": burn.burn_turns_document(made, query)["turns"],
+        "session": detail["sessions"],
+        "waste": burn.burn_waste_document(made, query)["sessions"],
+        "verify": burn.burn_verify_document(
+            [Reconciliation(s, 1.0, 1.0, False) for s in (child, sibling)], 0.0)["sessions"],
+    }
+    for name, entries in documents.items():
+        assert {e["session_id"]: e["session"] for e in entries} == {
+            child: "01a252d4-6a2", sibling: "01a252d4-6a2"}, name
+    for name in ("live", "session"):
+        parents = {e["session_id"]: e["parent_session_id"] for e in documents[name]}
+        assert parents == {child: parent, sibling: None}
+    assert detail["matched"] == {child[:12]: [child, sibling]}
+    assert burn.burn_session_document(made, child)["matched"] == {child: [child]}
+
+
+def test_token_counts_are_not_weighted(snapshot, call):
+    made = snapshot(calls=[
+        call(at=990.0, usage=Usage(1, 20, 300, 4000), cache_5m=5, cache_1h=15),
+        call(at=991.0, usage=Usage(1, 20, 300, 4000), cache_5m=20),
+    ])
+    counts = {"input": 2, "cache_write": 40, "cache_read": 600, "output": 8000,
+              "cache_5m": 25, "cache_1h": 15}
+    detail = burn.burn_session_document(made, "s1")
+    for entry in (burn.burn_document(made, Query())["sessions"][0], detail["sessions"][0],
+                  detail["totals"]):
+        assert {name: entry[name] for name in TOKENS} == counts
+
+
+def test_every_cost_says_where_it_came_from(snapshot, call, tool, monkeypatch):
+    """One session is billed, one is estimated in part, and one has no known price."""
+    monkeypatch.setattr("burn.analysis.rates_solved", lambda: {"billed": (2.0, 7)})
+    models = {"a": ["billed", "billed"], "b": ["billed", "unlisted"], "c": ["unlisted"] * 2}
+    made = snapshot(
+        calls=[call(at=100.0 + 500 * n, session=session, project=session, model=model,
+                    prompt=session, usage=Usage(cache_write=1000 * n + 1))
+               for session, pair in models.items() for n, model in enumerate(pair)],
+        tools=[tool(200.0, f"tool-{session}", session=session) for session in models],
+    )
+
+    def costs(entries, name):
+        return {e[name][-1]: (e["cost_source"], e["cost"] is None) for e in entries}
+
+    expected = {"a": ("reconciled", False), "b": ("estimated", False), "c": (None, True)}
+    query, both = Query(), ("estimated", False)
+    for doc, entries, name in (
+        (burn.burn_document(made, query), "sessions", "session"),
+        (burn.burn_turns_document(made, query), "turns", "session"),
+        (burn.burn_cost_document(made, query), "projects", "project"),
+        (burn.burn_session_document(made, list(models)), "sessions", "session"),
+    ):
+        doc = json.loads(json.dumps(doc))
+        assert costs(doc[entries], name) == expected
+        if "totals" in doc:
+            assert costs([{**doc["totals"], "name": "all"}], "name") == {"l": both}
+    # Growth is priced by the request that added it: b's is the one with no price.
+    grown = burn.burn_tools_document(made, query)
+    assert costs(grown["tools"], "name") == {**expected, "b": (None, True)}
+    assert grown["totals"]["cost_source"] == "estimated"
+    waste = burn.burn_waste_document(made, Query(sessions=("c",)))["totals"]
+    assert (waste["idle_events"], waste["premium_cost"], waste["cost_source"]) == (1, None, None)
+    empty = burn.burn_turns_document(Snapshot(at=1.0), query)["totals"]
+    assert (empty["cost"], empty["cost_source"]) == (0.0, None)
+
+
 def test_verify_lists_every_session_and_the_spread():
     found = [Reconciliation("a", 99.0, 100.0, False), Reconciliation("b", 40.0, 100.0, True)]
     doc = burn.burn_verify_document(found, at=7.0)
     assert doc == {
-        "schema": 2, "at": 7.0,
+        "schema": 3, "at": 7.0,
         "summary": {"count": 2, "median": 60.0, "worst": 60.0},
         "sessions": [
-            {"session": "b", "observed": 40.0, "billed": 100.0, "fanout": True, "unseen": 60.0},
-            {"session": "a", "observed": 99.0, "billed": 100.0, "fanout": False, "unseen": 1.0},
+            {"session_id": "b", "session": "b", "observed": 40.0, "billed": 100.0,
+             "fanout": True, "unseen": 60.0},
+            {"session_id": "a", "session": "a", "observed": 99.0, "billed": 100.0,
+             "fanout": False, "unseen": 1.0},
         ],
     }
     empty = burn.burn_verify_document([], at=7.0)
@@ -327,9 +412,9 @@ def test_latest_filters_by_session_and_project(tree):
 
     def sessions(**filters):
         doc = burn.burn_latest(60, remote=False, **filters)
-        return [row["session"] for row in doc["sessions"]]
+        return [row["session_id"] for row in doc["sessions"]]
 
-    assert sessions(sessions=["99999999-8888-7777"]) == ["99999999-888"]
+    assert sessions(sessions=["99999999-8888-7777"]) == ["99999999-8888-7777"]
     assert len(sessions(project="proj")) == 2 and sessions(project="nosuch") == []
 
 
@@ -345,7 +430,7 @@ def test_reports_read_the_transcripts_and_never_ask_for_quota(tree, monkeypatch,
     for report in (burn.burn_tools, burn.burn_turns, burn.burn_cost, burn.burn_waste):
         assert report(query)["window_minutes"] == 60
     doc = burn.burn_session("11111111-2222-3333", query)
-    assert doc["matched"] == {"11111111-2222-3333": ["11111111-222"]}
+    assert doc["matched"] == {"11111111-2222-3333": ["11111111-2222-3333"]}
     assert windows == [60] * 5
     assert burn.burn_tools()["window_minutes"] == 300
     assert asked == []
@@ -409,12 +494,39 @@ def test_documents_wait_for_quota_only_on_the_first_sample(tree, monkeypatch):
     sampled = burn.api.snapshot_sampled
     monkeypatch.setattr(
         burn.api, "snapshot_sampled",
-        lambda *args, settle: waits.append(settle) or sampled(*args, settle=settle),
+        lambda *args, **how: waits.append(how["settle"]) or sampled(*args, **how),
     )
-    stream = burn.burn_documents(60, interval=0.0, remote=False)
-    assert len(list(itertools.islice(stream, 3))) == 3
+    for settle in (None, 0.5):
+        stream = burn.burn_documents(60, interval=0.0, settle=settle)
+        assert len(list(itertools.islice(stream, 3))) == 3
+        stream.close()
+    assert waits == [burn.api.SETTLE, 0.0, 0.0, 0.5, 0.0, 0.0]
+
+
+@pytest.mark.parametrize(("settle", "found"), [(0, []), (0.05, []), (5, ["cc"])])
+def test_settle_bounds_the_wait(tree, asked, settle, found):
+    started = time.monotonic()
+    assert list(burn.burn_latest(60, settle=settle)["quotas"]) == found
+    assert time.monotonic() - started < settle + 0.25
+
+
+def test_cached_documents_show_what_another_process_saved(tree, asked):
+    stream = burn.burn_documents(60, interval=0.0, cached=True)
+    assert next(stream)["quotas"] == {} == burn.burn_latest(60, cached=True)["quotas"]
+    assert asked == []
+    burn.burn_latest(60)
+    assert list(next(stream)["quotas"]) == ["cc"] and len(asked) == 1
     stream.close()
-    assert waits == [burn.api.SETTLE, 0.0, 0.0]
+
+
+@pytest.mark.parametrize("read", [burn.burn_latest, burn.burn_documents])
+@pytest.mark.parametrize("bad", [
+    {"settle": -1}, {"settle": float("nan")}, {"settle": 1, "remote": False},
+    {"cached": True, "remote": False}, {"cached": True, "settle": 0},
+])
+def test_quota_options_that_make_no_sense_are_refused_at_the_call(read, bad):
+    with pytest.raises(ValueError):
+        read(60, **bad)
 
 
 def test_a_slow_first_document_does_not_cut_the_next_interval_short(tree, asked):

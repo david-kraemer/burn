@@ -9,7 +9,7 @@ import typing
 from collections.abc import Iterable, Iterator
 
 from ..model import Call, Quota, Source, Tooling, Usage
-from ..text import id_short, iso_epoch, seconds_span
+from ..text import iso_epoch, seconds_span
 from .base import AgentStyle, Fragment, expect_result, files_changed, lines_records
 
 __all__ = ["CodexHarness"]
@@ -34,7 +34,7 @@ class CodexHarness:
         return files_changed(self.root, ("*/*/*/rollout-*.jsonl",), horizon)
 
     def seed(self, path: pathlib.Path) -> Carry:
-        return Carry(session=id_short(path.stem[-36:]))
+        return Carry(session=path.stem[-36:])
 
     def parse(self, lines: Iterable[str], carry: Carry) -> Fragment:
         calls: list[tuple[str, Call]] = []
@@ -49,7 +49,10 @@ class CodexHarness:
                 case "session_meta":
                     # Ignore session_id here: a sub-agent's rollout file reports
                     # its *parent's* thread id, which would corrupt attribution.
-                    # seed() took carry.session from the filename.
+                    # seed() took carry.session from the filename. A forked rollout
+                    # repeats its parent's record too, so check whose this one is.
+                    if payload.get("id") == carry.session:
+                        carry.parent = payload.get("parent_thread_id")
                     carry.project = pathlib.Path(payload.get("cwd") or carry.project).name
                 case "turn_context":
                     carry.model = payload.get("model") or carry.model
@@ -78,6 +81,7 @@ class Carry:
     """What one rollout's next record may refer back to."""
 
     session: str = "?"
+    parent: str | None = None
     project: str = "?"
     model: str = "?"
     prompt: str = ""
@@ -125,6 +129,7 @@ def _call(payload: dict, at: float, stamp: str, carry: Carry) -> tuple[str, Call
             ),
             thinking=usage.get("reasoning_output_tokens") or 0,
             prompt=carry.prompt,
+            parent_session_id=carry.parent,
         ),
     )
 

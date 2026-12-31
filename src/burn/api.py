@@ -53,29 +53,44 @@ the values are older than fifteen minutes (``QUOTA_STALE``): they are then
 still present, but only so the windows' names and order stay known; treat
 their percentages, reset times and balances as unknown.
 
-Schema 2 replaced schema 1's ``quota``, ``quota_at``, ``quota_pending``,
-``spend`` and ``codex`` fields with ``quotas``.
+Sessions. ``session_id`` is the whole ID and ``session`` its first 12
+characters, as screens show it. ``parent_session_id`` names the session that
+started this one, or is null if none did or the transcript does not say.
+
+Costs. ``cost_source`` says what the ``cost`` beside it is: "reconciled" with
+what Claude Code billed, or "estimated", in full or in part, at list prices. An
+estimate leaves out requests with no known price. If no request has one, both
+are null.
+
+Schema 3 made ``session_id`` the whole ID beside ``session``, and an unknown
+``cost`` null instead of zero. Schema 2 replaced schema 1's ``quota``,
+``quota_at``, ``quota_pending``, ``spend`` and ``codex`` with ``quotas``.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 
 from .agents import ACCOUNTS
 from .analysis import (
+    Cost,
     Reconciliation,
     calls_sessions,
+    costs_total,
     rates_solved,
     rates_warm,
     transcripts_audit,
 )
-from .model import CACHE_TTL, Reading, Snapshot
+from .model import CACHE_TTL, Reading, Row, Snapshot
 from .query import (
     Detail,
     Query,
+    Recreation,
     Rollup,
+    Turn,
     calls_detail,
     calls_recreation,
     calls_rollup,
@@ -90,6 +105,7 @@ from .query import (
 )
 from .quota import QuotaService
 from .store import MemoryStore, TranscriptStore
+from .text import id_short
 
 __all__ = [
     "BURN_SCHEMA",
@@ -110,7 +126,7 @@ __all__ = [
     "burn_waste_document",
 ]
 
-BURN_SCHEMA = 2
+BURN_SCHEMA = 3
 
 # The longest any first sample waits for quota data, from when it is asked for:
 # the slowest account's deadline, and a moment for an answer cut off there to land.
@@ -128,15 +144,20 @@ def burn_latest(
     sessions: Sequence[str] = (),
     sort: str = "weight",
     remote: bool = True,
+    cached: bool = False,
+    settle: float | None = None,
 ) -> dict:
-    """One document. With ``remote``, wait up to the request deadline for quota data.
+    """One document. With ``remote``, wait up to ``settle`` seconds for quota data.
+
+    By default, wait as long as the slowest request may take. With ``settle=0``,
+    ask but do not wait. With ``cached``, only read what some process saved.
 
     ``source`` keeps one agent's sessions ("cc", "cx" or "ag"), ``project`` one
     project's, and ``sessions`` those with the given IDs or prefixes. ``sort``
     names the session field to order by, largest first.
     """
     query = Query(window=window, source=source, project=project, sessions=sessions, sort=sort)
-    return burn_document(snapshot_read(window, remote=remote), query)
+    return burn_document(snapshot_read(window, remote=remote, cached=cached, settle=settle), query)
 
 
 def burn_documents(
@@ -148,21 +169,29 @@ def burn_documents(
     sessions: Sequence[str] = (),
     sort: str = "weight",
     remote: bool = True,
+    cached: bool = False,
+    settle: float | None = None,
 ) -> Iterator[dict]:
     """A document every ``interval`` seconds, read incrementally, until the consumer stops.
 
     The first document waits for quota data as :func:`burn_latest` does. Later ones
     never wait: a quota request runs in the background and its answer appears
-    in the first document sampled after it lands.
+    in the first document sampled after it lands. With ``cached``, none is made,
+    and each document shows what other processes have saved by then.
     """
     query = Query(window=window, source=source, project=project, sessions=sessions, sort=sort)
-    store, quotas, settle = MemoryStore(), QuotaService(remote=remote), SETTLE
-    while True:
-        snapshot = snapshot_sampled(store, quotas, window, settle=settle)
-        settle = 0.0
-        due = time.monotonic() + interval
-        yield burn_document(snapshot, query)
-        time.sleep(max(0.0, due - time.monotonic()))
+    first = _settled(remote, cached, settle)
+
+    # A generator of its own, so that a bad argument fails here, not at the first document.
+    def documents() -> Iterator[dict]:
+        store, quotas = MemoryStore(), QuotaService(remote=remote)
+        for wait in itertools.chain([first], itertools.repeat(0.0)):
+            snapshot = snapshot_sampled(store, quotas, window, cached=cached, settle=wait)
+            due = time.monotonic() + interval
+            yield burn_document(snapshot, query)
+            time.sleep(max(0.0, due - time.monotonic()))
+
+    return documents()
 
 
 def burn_document(snapshot: Snapshot, query: Query) -> dict:
@@ -175,7 +204,7 @@ def burn_document(snapshot: Snapshot, query: Query) -> dict:
         "quotas": {
             source.value: _quota_document(reading) for source, reading in snapshot.quotas.items()
         },
-        "sessions": [dataclasses.asdict(row) for row in query_rows(query, snapshot)],
+        "sessions": [_session_document(row) for row in query_rows(query, snapshot)],
     }
 
 
@@ -223,7 +252,7 @@ def burn_tools_document(snapshot: Snapshot, query: Query) -> dict:
             "tools": len(growth.tools),
             "added": growth.added,
             "carried": growth.carried,
-            "cost": growth.cost,
+            **_cost_document(growth.cost),
         },
         "tools": [dataclasses.asdict(blame) for blame in growth.tools[: query.top]],
     }
@@ -238,9 +267,9 @@ def burn_turns_document(snapshot: Snapshot, query: Query) -> dict:
             "turns": len(turns),
             "calls": sum(t.calls for t in turns),
             "weight": sum(t.weight for t in turns),
-            "cost": sum(t.cost for t in turns),
+            **_cost_document(costs_total((t.cost, t.cost_source) for t in turns)),
         },
-        "turns": [dataclasses.asdict(turn) for turn in turns[: query.top]],
+        "turns": [_session_document(turn) for turn in turns[: query.top]],
     }
 
 
@@ -249,7 +278,7 @@ def burn_session_document(
 ) -> dict:
     """Every session matching a target, in detail and summed.
 
-    ``matched`` maps each target to the sessions it found, empty when it found
+    ``matched`` maps each target to the full IDs of the sessions it found, empty when it found
     none. ``targets`` replaces ``query.sessions``. ``project`` selects whole
     sessions.
     """
@@ -289,7 +318,7 @@ def burn_cost_document(snapshot: Snapshot, query: Query) -> dict:
             "projects": len(spent),
             "calls": sum(s.calls for s in spent),
             "weight": sum(s.weight for s in spent),
-            "cost": sum(s.cost for s in spent),
+            **_cost_document(costs_total((s.cost, s.cost_source) for s in spent)),
         },
         "projects": [dataclasses.asdict(entry) for entry in spent[: query.top]],
     }
@@ -307,9 +336,10 @@ def burn_waste_document(snapshot: Snapshot, query: Query) -> dict:
             "idle_events": report.waste.idle_events,
             "churn_tokens": report.waste.churn_tokens,
             "premium_tokens": report.waste.premium,
-            "premium_cost": report.premium_cost,
+            "premium_cost": report.waste.premium_cost,
+            "cost_source": report.waste.cost_source,
         },
-        "sessions": [dataclasses.asdict(entry) for entry in report.sessions[: query.top]],
+        "sessions": [_session_document(entry) for entry in report.sessions[: query.top]],
     }
 
 
@@ -321,7 +351,7 @@ def burn_verify_document(found: Iterable[Reconciliation], at: float) -> dict:
         "at": at,
         "summary": {"count": len(audit.entries), "median": audit.median, "worst": audit.worst},
         "sessions": [
-            {**dataclasses.asdict(entry), "unseen": entry.unseen} for entry in audit.entries
+            {**_session_document(entry), "unseen": entry.unseen} for entry in audit.entries
         ],
     }
 
@@ -329,24 +359,37 @@ def burn_verify_document(found: Iterable[Reconciliation], at: float) -> dict:
 # ------------------------------------------------------------------- sampling
 
 
-def snapshot_read(window: int, *, remote: bool = False) -> Snapshot:
-    """One snapshot, for a caller that needs no second. ``remote`` waits for quota data."""
-    return snapshot_sampled(MemoryStore(), QuotaService(remote=remote), window, settle=SETTLE)
+def snapshot_read(
+    window: int, *, remote: bool = False, cached: bool = False, settle: float | None = None
+) -> Snapshot:
+    """One snapshot, for a caller that needs no second. See :func:`burn_latest`."""
+    wait = _settled(remote, cached, settle)
+    return snapshot_sampled(
+        MemoryStore(), QuotaService(remote=remote), window, cached=cached, settle=wait
+    )
 
 
 def snapshot_sampled(
-    store: TranscriptStore, quotas: QuotaService, window: int, *, settle: float = 0.0
+    store: TranscriptStore,
+    quotas: QuotaService,
+    window: int,
+    *,
+    cached: bool = False,
+    settle: float = 0.0,
 ) -> Snapshot:
     """Read what is new, with billing rates solved and quota data beside it.
 
     Quota requests run while the transcripts are read and the rates solved. Then
-    wait for them only as long as is left of ``settle`` seconds.
+    wait for them only as long as is left of ``settle`` seconds. With ``cached``,
+    make no request.
     """
     deadline = time.monotonic() + settle
-    quotas.poll()
+    if not cached:
+        quotas.poll()
     stored = store.sync(window)
     rates_warm()
-    return stored.snapshot(quotas.readings(settle=deadline - time.monotonic()))
+    left = deadline - time.monotonic()
+    return stored.snapshot(quotas.cached() if cached else quotas.readings(settle=left))
 
 
 # -------------------------------------------------------------------- internals
@@ -355,6 +398,19 @@ def snapshot_sampled(
 def _reported(build: Callable[[Snapshot, Query], dict], query: Query | None) -> dict:
     query = query or Query()
     return build(snapshot_read(query.window), query)
+
+
+def _settled(remote: bool, cached: bool, settle: float | None) -> float:
+    """How long the first sample may wait for quota data. Refuse what makes no sense."""
+    if cached and not remote:
+        raise ValueError("cached shows saved quota data, which remote=False leaves out")
+    if settle is None:
+        return SETTLE
+    if cached or not remote:
+        raise ValueError("settle limits the wait for quota requests, and none would be made")
+    if not settle >= 0:  # NaN included.
+        raise ValueError("settle must not be negative")
+    return settle
 
 
 def _targeted(targets: str | Sequence[str], query: Query | None) -> Query:
@@ -376,9 +432,22 @@ def _heading(snapshot: Snapshot, query: Query) -> dict:
     }
 
 
+def _session_document(record: Row | Turn | Recreation | Reconciliation) -> dict:
+    """A record of one session, with its whole ID and the short one."""
+    fields = dataclasses.asdict(record)
+    return {"session_id": record.session, **fields, "session": id_short(record.session)}
+
+
+def _cost_document(cost: Cost) -> dict:
+    dollars, source = cost
+    return {"cost": dollars, "cost_source": source}
+
+
 def _detail_document(detail: Detail) -> dict:
     return {
-        "session": detail.session,
+        "session_id": detail.session,
+        "session": id_short(detail.session),
+        "parent_session_id": detail.parent_session_id,
         "source": detail.source,
         "projects": list(detail.projects),
         "ctx": detail.ctx,

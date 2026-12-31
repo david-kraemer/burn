@@ -65,7 +65,18 @@ class QuotaService:
         """The newest readings, after waiting up to ``settle`` seconds for requests still out."""
         deadline = time.monotonic() + settle
         for request in self._requests.values():
-            request.join(max(0.0, deadline - time.monotonic()))
+            left = max(0.0, deadline - time.monotonic())
+            request.join(min(left, threading.TIMEOUT_MAX))
+        return self._held()
+
+    def cached(self) -> dict[Source, Reading]:
+        """The newest readings any process has saved. Asks and waits for nobody."""
+        for source in self._records:
+            self._refresh(source)
+        return self._held()
+
+    def _held(self) -> dict[Source, Reading]:
+        """The readings in memory, each pending once it is too old to show."""
         found = {}
         for source, record in self._records.items():
             if record.reading is not None:

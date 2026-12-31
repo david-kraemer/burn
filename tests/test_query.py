@@ -16,7 +16,6 @@ from burn.query import (
     query_snapshot,
     query_whole,
     reconciliations_audit,
-    session_matches,
     targets_sessions,
 )
 from burn.tui.state import SORTS, View, view_rows
@@ -92,12 +91,6 @@ def test_sessions_match_by_any_prefix(mixed):
     assert query_snapshot(Query(sessions=("zzz",)), mixed).calls == ()
 
 
-def test_a_full_session_id_matches_its_shortened_key():
-    assert session_matches("11111111-222", "11111111-2222-3333-4444-555555555555")
-    assert session_matches("11111111-222", "1111")
-    assert not session_matches("11111111-222", "11111111-3")
-
-
 def test_targets_report_what_each_one_found(mixed):
     assert targets_sessions(["a", "bbb", "zz"], mixed.calls) == {
         "a": ["aaa"], "bbb": ["bbb"], "zz": [],
@@ -153,7 +146,18 @@ def test_the_screen_sorts_by_the_fields_the_command_line_offers():
 @pytest.mark.parametrize("field", SORT_FIELDS)
 def test_every_sort_field_orders_the_session_table(field, mixed):
     values = [getattr(row, field) for row in query_rows(Query(sort=field), mixed)]
-    assert values == sorted(values, reverse=True)
+    known = [value for value in values if value is not None]
+    assert values == sorted(known, reverse=True) + [None] * (len(values) - len(known))
+
+
+@pytest.mark.parametrize(("reverse", "expected"), [
+    (True, ["dear", "cheap", "heavy", "light"]), (False, ["cheap", "dear", "light", "heavy"]),
+])
+def test_unknown_costs_sort_last_either_way(snapshot, call, priced, reverse, expected):
+    calls = [call(session=name, model=model, usage=Usage(input=size)) for name, model, size in (
+        ("light", "free", 10), ("cheap", "cheap", 30), ("heavy", "free", 20), ("dear", "dear", 30))]
+    rows = query_rows(Query(sort="cost", reverse=reverse), snapshot(calls=calls))
+    assert [row.session for row in rows] == expected
 
 
 def test_top_does_not_cut_the_session_table(mixed):
@@ -181,6 +185,7 @@ def test_turns_rank_by_cost_then_weight(call, priced):
     turns = calls_turns(calls)
     assert [t.prompt for t in turns] == ["dear", "cheap", "heavy", "light"]
     assert (turns[0].cost, turns[0].when, turns[0].calls) == (10.0, 2.0, 1)
+    assert [t.cost for t in turns[2:]] == [None, None]
 
 
 def test_spend_is_grouped_by_agent_and_project(mixed):

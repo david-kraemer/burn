@@ -25,6 +25,7 @@ import sys
 from collections.abc import Callable
 
 from .api import (
+    SETTLE,
     burn_cost,
     burn_documents,
     burn_latest,
@@ -90,6 +91,15 @@ def _conflict(args: argparse.Namespace) -> str | None:
         return f"session IDs apply to 'session', not {args.view!r}"
     if args.project is not None and (args.view == "verify" or (live and not args.json)):
         return f"--project does not apply to {args.view!r}" + (" without --json" if live else "")
+    if args.cached and args.no_remote:
+        return "--cached shows saved quota data, which --no-remote leaves out"
+    if args.settle is not None:
+        if args.cached or args.no_remote:
+            return "--settle limits the wait for quota requests, and none would be made"
+        if not live:
+            return f"--settle does not apply to {args.view!r}, which requests no quota data"
+        if not (args.json or args.once or args.plain):
+            return "--settle needs --json, --once or --plain: the live screen never waits"
     return None
 
 
@@ -116,10 +126,10 @@ def _positive_count(text: str) -> int:
     return _positive(int, text, "count")
 
 
-def _non_negative_limit(text: str) -> float:
-    """Parse ``--limit``: 0.0 means "unset" (falsy); negative is truthy and must be rejected."""
+def _non_negative(text: str) -> float:
+    """Parse ``--settle``, or ``--limit``, where 0 means "unset"."""
     value = float(text)
-    if value < 0:
+    if not value >= 0:  # NaN included.
         raise argparse.ArgumentTypeError("must not be negative")
     return value
 
@@ -142,7 +152,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     spec.add_argument(
         "--limit",
-        type=_non_negative_limit,
+        type=_non_negative,
         default=0.0,
         help="five-hour Claude allowance in weighted tokens (accepts 40e6)",
     )
@@ -152,6 +162,16 @@ def _parser() -> argparse.ArgumentParser:
         "--no-remote",
         action="store_true",
         help="read local transcripts; skip the quota request",
+    )
+    spec.add_argument(
+        "--cached", action="store_true", help="show the last quota data saved; request none"
+    )
+    spec.add_argument(
+        "--settle",
+        type=_non_negative,
+        metavar="SECONDS",
+        help="with --json, --once or --plain, live view only: the longest to wait for quota "
+        f"data (default: {SETTLE:g})",
     )
     spec.add_argument("--source", choices=[s.value for s in Source], help="show one agent only")
     spec.add_argument(
@@ -192,14 +212,15 @@ def _show(args: argparse.Namespace) -> None:
     plain = args.plain or not sys.stdout.isatty()
     # The live screen needs a terminal; piped, it prints one frame.
     if args.view == LIVE and not args.once and not plain:
-        console_monitor(view, remote=not args.no_remote)
+        console_monitor(view, remote=not args.no_remote, cached=args.cached)
         return
     if args.view == "verify":
         snapshot = Snapshot()  # It reads the closed sessions itself, and nothing else.
     else:
         # The live view shows quota meters. It is the only view that requests
         # quota data, and with no later frame to show it in, waits for it.
-        snapshot = snapshot_read(args.window, remote=args.view == LIVE and not args.no_remote)
+        quota = _quota_flags(args) if args.view == LIVE else {}
+        snapshot = snapshot_read(args.window, **quota)
     render_report(args.view, snapshot, _query(args), view, args.target, plain=plain)
 
 
@@ -214,6 +235,11 @@ def _query(args: argparse.Namespace) -> Query:
     )
 
 
+def _quota_flags(args: argparse.Namespace) -> dict:
+    """How the arguments say to get quota data, as the library's functions take it."""
+    return {"remote": not args.no_remote, "cached": args.cached, "settle": args.settle}
+
+
 def _dump(args: argparse.Namespace) -> None:
     """Print the requested view as one JSON document."""
     query = _query(args)
@@ -223,7 +249,7 @@ def _dump(args: argparse.Namespace) -> None:
             source=args.source,
             project=args.project,
             sort=args.sort,
-            remote=not args.no_remote,
+            **_quota_flags(args),
         ),
         "tools": lambda: burn_tools(query),
         "turns": lambda: burn_turns(query),
@@ -243,7 +269,7 @@ def _follow(args: argparse.Namespace) -> None:
         source=args.source,
         project=args.project,
         sort=args.sort,
-        remote=not args.no_remote,
+        **_quota_flags(args),
     ):
         sys.stdout.write(json.dumps(doc, separators=(",", ":")) + "\n")
         sys.stdout.flush()

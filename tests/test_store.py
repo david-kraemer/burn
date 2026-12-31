@@ -50,7 +50,7 @@ def test_subagent_transcripts_are_read_into_the_parent_session(trees):
              recent(requestId="r3", isSidechain=True, message={"id": "m3"}))
     calls = MemoryStore().sync(60).calls
     assert len(calls) == 3
-    assert {c.session for c in calls} == {"session-one-"}
+    assert {c.session for c in calls} == {"session-one-two-three"}
     assert sum(c.sidechain for c in calls) == 2
 
 
@@ -262,14 +262,15 @@ def brain(monkeypatch, tmp_path):
 
 
 def test_antigravity_transcripts_are_read_from_the_full_log(brain):
-    logs = brain / "3195d720-9774-4143-b8e3-0468bf3f760c" / ".system_generated" / "logs"
+    session = "3195d720-9774-4143-b8e3-0468bf3f760c"
+    logs = brain / session / ".system_generated" / "logs"
     appended(logs / "transcript_full.jsonl", brain_step(**ag_plan(1, "read_file")),
              brain_step(**ag_result(2, "x" * 9000)))
     # The compact log clips results; reading it as well would double every call.
     appended(logs / "transcript.jsonl", brain_step(**ag_plan(1, "read_file")))
     snapshot = MemoryStore().sync(60)
     (call,) = snapshot.calls
-    assert (call.source, call.session) == (Source.ANTIGRAVITY, "3195d720-977")
+    assert (call.source, call.session) == (Source.ANTIGRAVITY, session)
     assert [(t.name, t.size) for t in snapshot.tools] == [("read_file", 9000)]
 
 

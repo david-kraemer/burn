@@ -11,6 +11,7 @@ from collections.abc import Iterable, Mapping
 
 __all__ = [
     "Call",
+    "CostSource",
     "Credits",
     "Quota",
     "Reading",
@@ -38,6 +39,13 @@ class Source(enum.StrEnum):
     CLAUDE = "cc"
     CODEX = "cx"
     ANTIGRAVITY = "ag"
+
+
+class CostSource(enum.StrEnum):
+    """Where a dollar figure came from."""
+
+    RECONCILED = "reconciled"  # Solved from the cost-state records Claude Code bills by.
+    ESTIMATED = "estimated"  # Tokens at the provider's list price.
 
 
 FANOUT_TOOLS = frozenset({"Task", "Agent", "Workflow", "invoke_subagent", "run_workflow", "swarm"})
@@ -92,6 +100,8 @@ class Call:
     prompt: str = ""
     fanout: bool = False
     sidechain: bool = False  # Made by a subagent, not the session's main thread.
+    # The session that started this one, for an agent whose subagents have their own.
+    parent_session_id: str | None = None
 
     @property
     def prefix(self) -> int:
@@ -199,14 +209,22 @@ class Row:
 
     source: Source
     session: str
+    parent_session_id: str | None
     project: str
     model: str
     ctx: int
     cache: float
+    input: int
+    cache_write: int
+    cache_read: int
+    output: int
+    cache_5m: int
+    cache_1h: int
     think: int
     weight: float
     rate: float
-    cost: float
+    cost: float | None
+    cost_source: CostSource | None
     calls: int
     first: float
     last: float
