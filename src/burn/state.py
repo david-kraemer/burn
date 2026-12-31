@@ -1,19 +1,21 @@
 """Interactive state and table rows.
 
-:class:`View` is frozen; a keypress produces a new one. Selection is keyed
-by row key, not index, so sorting/filtering/window changes never need to
-clamp or slide the cursor onto a neighbouring row.
+:class:`View` is what the keyboard drives: a query, plus the cursor, panes and
+prompts around it. :attr:`View.query` is the part that selects data.
+
+A view is frozen; a keypress produces a new one. Selection is keyed by row
+key, not index, so sorting/filtering/window changes never need to clamp or
+slide the cursor onto a neighbouring row.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import enum
-import operator
 import time
 
-from .analysis import snapshot_table
 from .model import Row, Snapshot, Source
+from .query import Query, query_rows
 
 __all__ = ["View"]
 
@@ -70,6 +72,17 @@ class View:
     started: float = dataclasses.field(default_factory=time.time)
 
     @property
+    def query(self) -> Query:
+        """The data this view shows, without the state of the screen around it."""
+        return Query(
+            window=self.window,
+            source=self.source,
+            needle=self.needle,
+            sort=self.sort,
+            reverse=self.reverse,
+        )
+
+    @property
     def seconds(self) -> float:
         return self.window * 60
 
@@ -86,12 +99,7 @@ class View:
 
 def view_rows(view: View, snapshot: Snapshot) -> list[Row]:
     """The filtered and sorted table."""
-    narrowed = snapshot.since(view.seconds).from_agent(view.source)
-    return sorted(
-        snapshot_table(narrowed, view.needle),
-        key=operator.attrgetter(view.sort),
-        reverse=view.reverse,
-    )
+    return query_rows(view.query, snapshot)
 
 
 def view_cursor(view: View, table: list[Row]) -> int:

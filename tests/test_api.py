@@ -7,7 +7,19 @@ import time
 import pytest
 
 import burn
-from burn import Credits, Quota, Reading, Snapshot, Source, Spend, Usage, View, ingest
+from burn import (
+    Credits,
+    Query,
+    Quota,
+    Reading,
+    Reconciliation,
+    Snapshot,
+    Source,
+    Spend,
+    Usage,
+    View,
+    ingest,
+)
 
 DOCUMENT_KEYS = {"schema", "at", "window_minutes", "source", "quotas", "sessions"}
 READING_KEYS = {"at", "pending", "windows", "spend", "credits"}
@@ -104,6 +116,170 @@ def test_a_pending_document_keeps_its_windows_and_their_age(reported):
     assert doc["at"] - doc["quotas"]["cc"]["at"] == 3600
 
 
+# ------------------------------------------------------------- query and view
+
+
+def test_a_query_and_its_view_give_the_same_document(reported):
+    view = View(window=60, source=Source.CLAUDE, needle="a", sort="session", reverse=False)
+    assert burn.burn_document(reported, view) == burn.burn_document(reported, view.query)
+
+
+def test_the_snapshot_document_gains_no_fields(reported):
+    """The live contract is fixed at schema 2; reports carry their own fields."""
+    doc = burn.burn_document(reported, Query(project="p", sessions=("aaa",)))
+    assert doc.keys() == DOCUMENT_KEYS
+
+
+def test_the_snapshot_document_lists_every_session_whatever_top_says(snapshot, call):
+    crowded = snapshot(calls=[call(at=999.0, session=f"s{n:02d}") for n in range(40)])
+    assert len(burn.burn_document(crowded, Query(top=3))["sessions"]) == 40
+
+
+# ------------------------------------------------------------------- reports
+
+
+@pytest.fixture
+def worked(snapshot, call, tool):
+    """Two related sessions and one of another agent, with growth, turns and cache writes."""
+    return snapshot(
+        at=10_000.0,
+        calls=[
+            call(at=9000.0, session="aaa1", project="p", prompt="first ask", thinking=3,
+                 usage=Usage(10, 100, 0, 5), cache_5m=100),
+            call(at=9050.0, session="aaa1", project="q", prompt="first ask", fanout=True,
+                 usage=Usage(10, 900, 100, 5), cache_1h=900),
+            call(at=9900.0, session="aaa1", project="p", prompt="second ask",
+                 usage=Usage(10, 200, 0, 5), cache_5m=200),
+            call(at=9910.0, session="aaa2", project="p", prompt="other", model="m2",
+                 usage=Usage(10, 0, 30, 5)),
+            call(at=9920.0, session="bbb1", project="spade", source="cx", model="gpt-5.6",
+                 usage=Usage(50, 0, 50, 1)),
+        ],
+        tools=[tool(9020.0, "Bash", session="aaa1"),
+               tool(9030.0, "Read", session="aaa1", size=50), tool(9915.0, "exec", session="bbb1")],
+    )
+
+
+HEADING = {"schema", "at", "window_minutes", "source", "project"}
+REPORTS = {
+    "tools": burn.burn_tools_document,
+    "turns": burn.burn_turns_document,
+    "session": lambda s, q: burn.burn_session_document(s, ["aaa"], q),
+    "cost": burn.burn_cost_document,
+    "waste": burn.burn_waste_document,
+}
+
+
+@pytest.mark.parametrize("build", REPORTS.values(), ids=REPORTS)
+@pytest.mark.parametrize("empty", [False, True])
+def test_every_report_describes_itself_and_is_plain_json(build, empty, worked):
+    query = Query(window=60, source=Source.CLAUDE, project="p")
+    doc = build(Snapshot(at=5.0) if empty else worked, query)
+    assert doc.keys() >= HEADING | {"totals"}
+    assert (doc["schema"], doc["at"]) == (2, 5.0 if empty else 10_000.0)
+    assert (doc["window_minutes"], doc["source"], doc["project"]) == (60, "cc", "p")
+    assert json.loads(json.dumps(doc)) == doc
+
+
+def test_tools_totals_cover_the_tools_that_top_cut(worked):
+    every = burn.burn_tools_document(worked, Query())
+    cut = burn.burn_tools_document(worked, Query(top=1))
+    assert len(cut["tools"]) == 1 < len(every["tools"]) == cut["totals"]["tools"]
+    assert cut["totals"] == every["totals"]
+    assert every["tools"][0].keys() == {"name", "added", "calls", "carried", "cost"}
+    assert every["totals"]["carried"] == sum(t["carried"] for t in every["tools"])
+
+
+def test_turns_carry_their_whole_prompt(snapshot, call):
+    prompt = "word " * 100
+    doc = burn.burn_turns_document(snapshot(calls=[call(at=999.0, prompt=prompt)]), Query())
+    (turn,) = doc["turns"]
+    assert turn.keys() == {
+        "when", "source", "session", "project", "calls", "weight", "cost", "prompt",
+    }
+    assert turn["prompt"] == prompt and turn["when"] == 999.0
+
+
+def test_session_reports_several_targets_and_the_ones_not_found(worked):
+    doc = burn.burn_session_document(worked, ["aaa", "bbb1", "zzz"])
+    assert doc["matched"] == {"aaa": ["aaa1", "aaa2"], "bbb1": ["bbb1"], "zzz": []}
+    assert {s["session"] for s in doc["sessions"]} == {"aaa1", "aaa2", "bbb1"}
+    weights = [s["weight"] for s in doc["sessions"]]
+    assert weights == sorted(weights, reverse=True)
+    totals = doc["totals"]
+    assert (totals["sessions"], totals["calls"]) == (3, 5)
+    assert totals["weight"] == pytest.approx(sum(weights))
+    assert {m["model"] for m in totals["models"]} == {"claude-opus-5", "m2", "gpt-5.6"}
+
+
+def test_session_describes_each_session(worked):
+    (one,) = burn.burn_session_document(worked, "aaa1")["sessions"]
+    assert (one["source"], one["projects"]) == ("cc", ["p", "q"])
+    assert (one["ctx"], one["peak"], one["compactions"]) == (210, 1010, 1)
+    assert (one["cache_write"], one["think"], one["fanout"]) == (1200, 3, True)
+    assert one["cache"] == pytest.approx(100 * 100 / 1330)
+    assert [t["name"] for t in one["tools"]] == ["Bash", "Read"]
+
+
+def test_overlapping_targets_count_a_session_once(worked):
+    doc = burn.burn_session_document(worked, ["aaa", "aaa1"])
+    assert doc["matched"]["aaa1"] == ["aaa1"]
+    assert doc["totals"]["sessions"] == len(doc["sessions"]) == 2
+
+
+def test_session_targets_replace_the_querys_sessions(worked):
+    doc = burn.burn_session_document(worked, "bbb", Query(sessions=("aaa",)))
+    assert list(doc["matched"]) == ["bbb"]
+
+
+@pytest.mark.parametrize("targets", [[], "", ["aaa", ""]])
+def test_session_refuses_missing_or_blank_targets(targets, worked):
+    with pytest.raises(ValueError):
+        burn.burn_session_document(worked, targets)
+
+
+def test_cost_lists_rates_and_spend(worked, monkeypatch):
+    from burn import analysis, api
+
+    for module in (analysis, api):
+        monkeypatch.setattr(module, "rates_solved", lambda: {"m2": (2.0, 7)})
+    doc = burn.burn_cost_document(worked, Query(top=1))
+    assert doc["rates"] == [{"model": "m2", "dollars_per_weighted_mtok": 2.0, "samples": 7}]
+    assert doc["totals"]["projects"] == 3 and len(doc["projects"]) == 1
+    assert doc["totals"]["cost"] == pytest.approx(38 * 2.0 / 1e6)
+
+
+def test_waste_splits_idle_from_churn(worked):
+    doc = burn.burn_waste_document(worked, Query())
+    totals = doc["totals"]
+    assert (totals["idle_tokens"], totals["idle_events"], totals["churn_tokens"]) == (200, 1, 900)
+    assert totals["premium_tokens"] == pytest.approx(200 * 1.15)
+    assert doc["sessions"] == [{
+        "session": "aaa1", "cache_write": 1200, "cache_5m": 300, "cache_1h": 900, "resumes": 1,
+    }]
+
+
+def test_a_project_filter_invents_no_idle_gap(worked):
+    """Without the call made in q, aaa1's writes would all seem to follow one long gap."""
+    whole = burn.burn_waste_document(worked, Query(sessions=("aaa1",)))["totals"]
+    assert burn.burn_waste_document(worked, Query(project="p"))["totals"] == whole
+
+
+def test_verify_lists_every_session_and_the_spread():
+    found = [Reconciliation("a", 99.0, 100.0, False), Reconciliation("b", 40.0, 100.0, True)]
+    doc = burn.burn_verify_document(found, at=7.0)
+    assert doc == {
+        "schema": 2, "at": 7.0,
+        "summary": {"count": 2, "median": 60.0, "worst": 60.0},
+        "sessions": [
+            {"session": "b", "observed": 40.0, "billed": 100.0, "fanout": True, "unseen": 60.0},
+            {"session": "a", "observed": 99.0, "billed": 100.0, "fanout": False, "unseen": 1.0},
+        ],
+    }
+    empty = burn.burn_verify_document([], at=7.0)
+    assert empty["summary"] == {"count": 0, "median": None, "worst": None}
+
+
 # ------------------------------------------------------------------ sampling
 
 
@@ -143,6 +319,47 @@ def test_latest_returns_one_document(tree):
     append(path, record("m1"))
     doc = asyncio.run(burn.burn_latest(60, remote=False))
     assert [row["session"] for row in doc["sessions"]] == ["11111111-222"]
+
+
+def test_latest_filters_by_session_and_project(tree):
+    path, _ = tree
+    append(path, record("m1"), record("m2", session="99999999-8888-7777"))
+
+    def sessions(**filters):
+        doc = asyncio.run(burn.burn_latest(60, remote=False, **filters))
+        return [row["session"] for row in doc["sessions"]]
+
+    assert sessions(sessions=["99999999-8888-7777"]) == ["99999999-888"]
+    assert len(sessions(project="proj")) == 2 and sessions(project="nosuch") == []
+
+
+def test_reports_read_the_transcripts_and_never_ask_for_quota(tree, monkeypatch):
+    path, _ = tree
+    append(path, record("m1"))
+    asked = []
+    sample = ingest.Tailer.sample
+
+    async def spied(self, window, settle=0.0):
+        asked.append((window, self._remote, settle))
+        return await sample(self, window, settle)
+
+    monkeypatch.setattr(ingest.Tailer, "sample", spied)
+    query = Query(window=60)
+    for report in (burn.burn_tools, burn.burn_turns, burn.burn_cost, burn.burn_waste):
+        assert asyncio.run(report(query))["window_minutes"] == 60
+    doc = asyncio.run(burn.burn_session("11111111-2222-3333", query))
+    assert doc["matched"] == {"11111111-2222-3333": ["11111111-222"]}
+    assert asked == [(60, False, 0.0)] * 5
+    assert asyncio.run(burn.burn_tools())["window_minutes"] == 300
+
+
+def test_verify_reads_the_closed_sessions(monkeypatch):
+    from burn import api
+
+    monkeypatch.setattr(
+        api, "transcripts_audit", lambda: [Reconciliation("a", 50.0, 100.0, False)]
+    )
+    assert asyncio.run(burn.burn_verify())["summary"]["count"] == 1
 
 
 def test_documents_read_only_what_was_appended(tree):

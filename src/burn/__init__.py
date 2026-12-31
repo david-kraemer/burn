@@ -7,6 +7,7 @@ from .format import *
 from .ingest import *
 from .keys import *
 from .model import *
+from .query import *
 from .quota import *
 from .state import *
 from .views import *

@@ -35,7 +35,7 @@ Run `burn` without a subcommand to open the live monitor.
 burn
 burn tools
 burn turns
-burn session <session-id-prefix>
+burn session <session-id-prefix> [<session-id-prefix> ...]
 burn cost
 burn waste
 burn verify
@@ -48,7 +48,7 @@ The views have these purposes:
 | `burn` | Show token use by session. |
 | `burn tools` | Show context growth by tool. |
 | `burn turns` | Show the most expensive prompts. |
-| `burn session <id>` | Show one session in detail. |
+| `burn session <id> [<id> ...]` | Show one or more sessions in detail. |
 | `burn cost` | Estimate spend by model and project. |
 | `burn waste` | Show cache tokens recreated after idle periods. |
 | `burn verify` | Compare observed Claude tokens with Claude totals. |
@@ -58,6 +58,7 @@ Common options:
 ```text
 --window <minutes>    History window. The default is 300 minutes.
 --source cc|cx|ag     Show Claude Code, Codex, or Antigravity only.
+--project <name>      Show one project only, by exact name.
 --sort <column>       Select the initial sort column.
 --top <number>        Limit rows in detail views. The default is 15.
 --interval <seconds>  Refresh interval for the live view. The default is 2.
@@ -65,8 +66,8 @@ Common options:
 --no-remote           Read local transcripts. Skip the quota request.
 --once                Print one live-view frame and exit.
 --plain               Print ASCII text without colour.
---json                Print one snapshot as JSON. See "Programmatic use".
---follow              With --json, print a document per line every --interval.
+--json                Print the view as one JSON document. See "Programmatic use".
+--follow              With --json, live view only: a document per line every --interval.
 ```
 
 For example:
@@ -76,6 +77,13 @@ burn --window 60 --source cx
 burn tools --window 1440 --top 20
 burn --once
 ```
+
+`--project` works with every detail view except `verify`, and with the live
+view's `--json`; on the live screen, press `/` instead. A session can move
+between projects. `turns`, `cost` and the session rows count only the
+requests made in the project. `tools`, `session` and `waste` keep the whole
+of each session that ran in it, because they compare each request with the
+one before.
 
 When standard output is not a terminal, every view prints plain ASCII text
 with no colour codes, no block characters, and no trailing blanks, and the
@@ -199,16 +207,29 @@ infer costs that Codex does not record.
 prints one compact document per line (JSON Lines) every `--interval` seconds,
 flushing after each. It reads transcripts incrementally and exits quietly on
 Ctrl-C or when the reader closes the pipe. `--window`, `--source`, `--sort`,
-and `--no-remote` apply to both.
+`--project`, and `--no-remote` apply to both.
 
 ```sh
 burn --json --window 60 | jq '.sessions[] | {session, weight}'
 burn --json --follow --interval 5 --no-remote | jq -c "{at, sessions: (.sessions | length)}"
 ```
 
+Every other command takes `--json` too, and prints one report document (see
+"Report documents"). `--follow` does not apply to them. They never request
+quota.
+
+```sh
+burn tools --json --window 1440 | jq '.tools[] | {name, carried}'
+burn session 01a2cc27 7f3e --json | jq '.matched, .totals.weight'
+burn verify --json | jq .summary
+```
+
+`burn session --json` with no ID, or a blank one, is an error (exit status
+2). An ID that matches nothing is not: its entry in `matched` is empty.
+
 Python programs can import the same data from the `burn` package. Public
 functions carry the `burn_` prefix and live at the top level; records keep
-their class names (`burn.Snapshot`, `burn.View`, …). Submodules are
+their class names (`burn.Snapshot`, `burn.Query`, …). Submodules are
 implementation detail.
 
 ```python
@@ -220,15 +241,34 @@ doc = asyncio.run(burn.burn_latest(window=60))           # one document
 async def watch():
     async for doc in burn.burn_documents(window=60, interval=5):   # until you stop
         ...
+
+query = burn.Query(window=1440, project="burn", top=5)
+tools = asyncio.run(burn.burn_tools(query))              # one report
+pair = asyncio.run(burn.burn_session(["01a2cc27", "7f3e"], query))
 ```
+
+`burn.Query` says which data to report: `window` (minutes), `source`,
+`sessions` (IDs or prefixes), `project`, `needle` (a substring, as `/` in the
+live view), `sort` and `reverse` (session rows only), and `top` (the longest
+a report's lists may be; session rows are never cut).
 
 | Function | Returns |
 | --- | --- |
-| `async burn_latest(window=300, *, source=None, sort="weight", remote=True)` | One document. Waits up to ten seconds for quota data. |
-| `async burn_documents(window=300, *, interval=2.0, source=None, sort="weight", remote=True)` | An async generator of documents. Only the first waits for quota data. |
-| `burn_document(snapshot, view)` | The document for a `Snapshot` and `View`. Pure. |
+| `async burn_latest(window=300, *, source=None, project=None, sessions=(), sort="weight", remote=True)` | One document. Waits up to ten seconds for quota data. |
+| `async burn_documents(window=300, *, interval=2.0, source=None, project=None, sessions=(), sort="weight", remote=True)` | An async generator of documents. Only the first waits for quota data. |
+| `burn_document(snapshot, query)` | The document for a `Snapshot` and `Query`. Also accepts a `View`. |
+| `async burn_tools(query=None)`, `burn_turns`, `burn_cost`, `burn_waste` | One report document, read from the transcripts. |
+| `async burn_session(targets, query=None)` | The report on the sessions with the given IDs or prefixes. |
+| `async burn_verify()` | The report on every closed Claude session. |
+| `burn_tools_document(snapshot, query)`, `burn_turns_document`, `burn_cost_document`, `burn_waste_document` | The same reports from a `Snapshot` already read. |
+| `burn_session_document(snapshot, targets, query=None)` | The same, for sessions. |
+| `burn_verify_document(found, at)` | The same, from `Reconciliation` records. |
 
-### Document schema
+To build several reports from one read, sample once with
+`burn.Tailer(remote=False).sample(window)` and call the `_document` functions.
+The sample must reach back at least as far as the query's window.
+
+### Snapshot document
 
 Fields may be added. Existing fields keep their names and meanings. `schema`
 changes only when a field is removed or redefined. Times are Unix epoch
@@ -272,6 +312,40 @@ rows by `session` to total a session.
 
 Schema 2 replaced schema 1's `quota`, `quota_at`, `quota_pending`, `spend`,
 and `codex` fields with `quotas`.
+
+### Report documents
+
+Every report has `schema` and `at`. All but `verify` also have
+`window_minutes`, `source`, `project` (the filters used, or null) and
+`totals`. `totals` covers everything selected, so it can exceed the sum of a
+list that `--top` cut. Fields named as in `sessions[]` above mean the same.
+
+| Command | Field | Meaning |
+| --- | --- | --- |
+| `tools` | `totals` | `tools` (how many), `added`, `carried`, `cost`. |
+| | `tools[]` | `name`, `calls`, `added`, `carried`, `cost`; largest `carried` first. |
+| `turns` | `totals` | `turns`, `calls`, `weight`, `cost`. |
+| | `turns[]` | `when`, `source`, `session`, `project`, `calls`, `weight`, `cost`, and the whole `prompt`; most expensive first. |
+| `session` | `matched` | The session keys each given ID matched; an empty list for none. |
+| | `totals` | `sessions`, `compactions`, `calls`, `first`, `last`, `weight`, `cost`, `cache`, `cache_write`, `think`, `fanout`, `models[]`. |
+| | `sessions[]` | The same usage fields for one session, with `session`, `source`, `projects`, `ctx`, `peak` (largest context), `compactions`, and `tools[]` as above; heaviest first. |
+| | `models[]` | `model`, `calls`, `weight`, `cost`; heaviest first. |
+| `cost` | `rates[]` | `model`, `dollars_per_weighted_mtok`, `samples` (sessions it was solved from). |
+| | `totals` | `projects`, `calls`, `weight`, `cost`. |
+| | `projects[]` | `source`, `project`, `calls`, `weight`, `cost`; most expensive first. |
+| `waste` | `idle_seconds` | A longer gap than this counts as idle. |
+| | `totals` | `sessions`, `idle_tokens`, `idle_events`, `churn_tokens`, `premium_tokens` (weighted), `premium_cost`. |
+| | `sessions[]` | `session`, `cache_write`, `cache_5m`, `cache_1h`, `resumes`; most `cache_write` first. |
+| `verify` | `summary` | `count`, `median` and `worst` of `unseen`; null with no sessions. |
+| | `sessions[]` | `session`, `observed`, `billed`, `unseen` (percent of billed; negative when `burn` overcounts), `fanout`; widest gap first. |
+
+`burn verify` covers all of Claude's history. `--window`, `--source` and
+`--top` do not narrow it. Its JSON lists every session; the text view hides
+gaps under 15%.
+
+An Antigravity session's subagents run as sessions of their own, so its
+`fanout` marks usage that its row does not include. Claude's subagents are
+counted in the session that started them.
 
 ## Requirements
 
