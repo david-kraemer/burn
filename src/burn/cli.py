@@ -237,16 +237,13 @@ def _dump(args: argparse.Namespace) -> None:
 
 def _follow(args: argparse.Namespace) -> None:
     """Print one compact JSON document per line, flushed, until stopped or the pipe closes."""
-    stream = burn_documents(
+    for doc in burn_documents(
         args.window,
         interval=args.interval,
         source=args.source,
         project=args.project,
         sort=args.sort,
         remote=not args.no_remote,
-    )
-    # Closed here, not by the garbage collector: closing ends the quota polls.
-    with contextlib.closing(stream):
-        for doc in stream:
-            sys.stdout.write(json.dumps(doc, separators=(",", ":")) + "\n")
-            sys.stdout.flush()
+    ):
+        sys.stdout.write(json.dumps(doc, separators=(",", ":")) + "\n")
+        sys.stdout.flush()

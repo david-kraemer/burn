@@ -8,7 +8,6 @@ import time
 import pytest
 
 from burn.agents import AntigravityHarness, ClaudeHarness, CodexHarness
-from burn.background import run_detached
 from burn.model import Quota, Reading, Source
 from burn.store import MemoryStore, StoredData
 from transcripts import (
@@ -345,15 +344,6 @@ def test_what_a_sync_returned_does_not_change(trees):
     appended(path, bash("t2"), bash_result("t2"), recent(requestId="r9"))
     assert len(store.sync(300).tools) == 2
     assert (first.calls, first.tools, dict(first.inline_quotas)) == before
-
-
-def test_syncs_may_move_between_threads(trees):
-    path = trees / "-proj" / "session-one-two-three.jsonl"
-    appended(path, bash("t1"))
-    store = MemoryStore()
-    store.sync(300)
-    appended(path, bash_result("t1"))
-    assert [t.name for t in run_detached(lambda: store.sync(300)).result(10).tools] == ["Bash"]
 
 
 def test_a_rewritten_file_starts_over_with_a_fresh_carry(trees):

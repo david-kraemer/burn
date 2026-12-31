@@ -1,32 +1,31 @@
 """Run the interactive loop.
 
-Reading a few hundred transcripts takes long enough to feel, so every read after
-the first runs on another thread, one at a time. The loop waits for a keypress,
-a finished read or the next tick, whichever is first, so a key is served while a
-read is still in flight. Every keypress replaces the view outright.
+Sampling reads a few hundred files. That takes long enough to feel, so it
+runs as a task, not inline. Keystrokes are served by the event loop while
+a sample is still in flight, and the screen never freezes mid-read. This
+loop is the view's only owner. Every keypress replaces the view outright,
+so there is no state to synchronise.
 """
 
 from __future__ import annotations
 
+import asyncio
 import codecs
-import concurrent.futures
 import contextlib
 import os
-import selectors
-import socket
 import sys
 import termios
 import time
 import tty
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 
 from rich.console import Console
 from rich.live import Live
 
-from ..api import snapshot_sampled, transcripts_read
-from ..background import run_detached
+from ..api import snapshot_sampled
+from ..model import Snapshot
 from ..quota import QuotaService
-from ..store import MemoryStore, StoredData, TranscriptStore
+from ..store import MemoryStore
 from .dashboard import snapshot_dashboard
 from .keys import key_apply
 from .state import View, view_rows
@@ -38,115 +37,98 @@ CSI = "\x1b["
 
 def console_monitor(view: View, remote: bool = True, console: Console | None = None) -> None:
     """Redraw on a timer or after a keypress, until the quit key."""
-    console = Console() if console is None else console
-    store = MemoryStore()
-    with _inbox() as inbox, QuotaService(remote=remote) as quotas:
-        # Sample before the alternate screen so the first frame isn't empty.
-        # Do not wait for quota data. Use the cached window shape for meter
-        # height. Add the values after the request completes.
-        snapshot = snapshot_sampled(store, quotas, view.window)
-        with Live(console=console, screen=True, auto_refresh=False) as live:
-            reading: concurrent.futures.Future[StoredData] | None = None
-            window = view.window
-            due = time.monotonic() + view.interval
-            while True:
-                frame = snapshot_dashboard(snapshot, view, console.size.height)
-                live.update(frame, refresh=True)
-                now = time.monotonic()
-                # A new window is due at once: a wider one needs older files.
-                expired = now >= due or view.window != window
-                if reading is None and not view.paused and expired:
-                    window = view.window
-                    reading = _reading(store, window, inbox)
-
-                # Wait on the clock only when no other event can wake us.
-                # A running read wakes us when it completes.
-                idle = view.paused or reading is not None
-                keys = inbox.wait(None if idle else max(0.0, due - now))
-                if reading is not None and reading.done():
-                    snapshot = reading.result().snapshot(quotas.poll())
-                    reading = None
-                    due = time.monotonic() + view.interval
-                for key in keys:
-                    updated = key_apply(key, view, view_rows(view, snapshot))
-                    if updated is None:
-                        return
-                    view = updated
+    asyncio.run(_monitor(view, remote, Console() if console is None else console))
 
 
 # -------------------------------------------------------------------- internals
 
 
-class Inbox:
-    """Wait for keypresses, or for another thread to call :meth:`wake`."""
+async def _monitor(view: View, remote: bool, console: Console) -> None:
+    store, quotas = MemoryStore(), QuotaService(remote=remote)
+    async with _keyboard() as pressed:
+        # Sample before the alternate screen so the first frame isn't empty.
+        # Do not wait for quota data. Use the cached window shape for meter
+        # height. Add the values after the request completes.
+        snapshot = await asyncio.to_thread(snapshot_sampled, store, quotas, view.window)
+        with Live(console=console, screen=True, auto_refresh=False) as live:
+            sampling: asyncio.Task[Snapshot] | None = None
+            waiting: asyncio.Task[str] | None = None
+            due = time.monotonic() + view.interval
+            resample_now = False
+            try:
+                while True:
+                    frame = snapshot_dashboard(snapshot, view, console.size.height)
+                    live.update(frame, refresh=True)
+                    now = time.monotonic()
+                    if sampling is None and not view.paused and (resample_now or now >= due):
+                        sampling = asyncio.create_task(
+                            asyncio.to_thread(snapshot_sampled, store, quotas, view.window)
+                        )
+                        resample_now = False
+                    if waiting is None:
+                        waiting = asyncio.create_task(pressed.get())
 
-    def __init__(self, terminal: int | None) -> None:
-        # A socket pair, not a pipe: a read that outlives the screen then wakes a
-        # closed socket, not whichever file has since taken the descriptor.
-        self._bell, self._ringer = socket.socketpair()
-        self._ringer.setblocking(False)
-        self._terminal = terminal
-        self._selector = selectors.DefaultSelector()
-        self._selector.register(self._bell, selectors.EVENT_READ)
-        if terminal is not None:
-            self._selector.register(terminal, selectors.EVENT_READ)
-        # Holds a multi-byte UTF-8 char across reads instead of mojibaking it.
-        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+                    # Wait on the clock only when no other event can wake us.
+                    # A running sample wakes us when it completes.
+                    pending = {waiting} if sampling is None else {waiting, sampling}
+                    idle = view.paused or sampling is not None
+                    done, _ = await asyncio.wait(
+                        pending,
+                        timeout=None if idle else max(0.0, due - now),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if sampling in done:
+                        snapshot = sampling.result()
+                        sampling = None
+                        due = time.monotonic() + view.interval
+                    if waiting in done:
+                        key = waiting.result()
+                        waiting = None
+                        updated = key_apply(key, view, view_rows(view, snapshot))
+                        if updated is None:
+                            return
+                        if updated.window != view.window:
+                            # A widen needs older files. `due` alone can't
+                            # carry this: an in-flight sample's completion
+                            # resets it before the new window is read. This
+                            # flag survives that reset.
+                            resample_now = True
+                        view = updated
+            finally:
+                for task in (sampling, waiting):
+                    if task is not None:
+                        task.cancel()
 
-    def wait(self, timeout: float | None) -> list[str]:
-        """The keys pressed, or none at a wake-up or after ``timeout`` seconds."""
-        ready = [key.fileobj for key, _ in self._selector.select(timeout)]
-        if self._bell in ready:
-            self._bell.recv(1024)
-        return self._keys() if self._terminal in ready else []
 
-    def wake(self) -> None:
-        """End the current wait, or the next one. Safe from any thread."""
-        with contextlib.suppress(OSError):  # Already ringing, or already closed.
-            self._ringer.send(b"\0")
+@contextlib.asynccontextmanager
+async def _keyboard() -> AsyncIterator[asyncio.Queue[str]]:
+    """Return queued keypresses, or none when stdin is not a terminal."""
+    queue: asyncio.Queue[str] = asyncio.Queue()
+    if not sys.stdin.isatty():
+        yield queue
+        return
 
-    def close(self) -> None:
-        self._selector.close()
-        self._bell.close()
-        self._ringer.close()
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    loop = asyncio.get_running_loop()
+    # Holds a multi-byte UTF-8 char across reads instead of mojibaking it.
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
 
-    def _keys(self) -> list[str]:
+    def readable() -> None:
         try:
-            data = os.read(self._terminal, 1024)
+            data = os.read(fd, 1024)
         except OSError:
-            data = b""
-        if not data:  # The terminal is gone, and would read as ready forever.
-            self._selector.unregister(self._terminal)
-        return _split(self._decoder.decode(data))
+            return
+        for key in _split(decoder.decode(data)):
+            queue.put_nowait(key)
 
-
-@contextlib.contextmanager
-def _inbox() -> Iterator[Inbox]:
-    """Listen to the keyboard, unbuffered, or to nothing if stdin is no terminal."""
-    fd = sys.stdin.fileno() if sys.stdin.isatty() else None
-    saved = None if fd is None else termios.tcgetattr(fd)
-    inbox = Inbox(fd)
     try:
-        if fd is not None:
-            tty.setcbreak(fd)
-        yield inbox
+        tty.setcbreak(fd)
+        loop.add_reader(fd, readable)
+        yield queue
     finally:
-        if fd is not None:
-            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
-        inbox.close()
-
-
-def _reading(
-    store: TranscriptStore, window: int, inbox: Inbox
-) -> concurrent.futures.Future[StoredData]:
-    """Read on another thread, then wake the loop. Leave the store alone until then.
-
-    Quitting does not wait for it. It writes nothing but the rates cache, which
-    is replaced in one step.
-    """
-    reading = run_detached(lambda: transcripts_read(store, window))
-    reading.add_done_callback(lambda _: inbox.wake())
-    return reading
+        loop.remove_reader(fd)
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
 
 def _split(data: str) -> list[str]:

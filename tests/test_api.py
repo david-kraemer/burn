@@ -384,35 +384,13 @@ def asked(monkeypatch):
     class Account:
         source, timeout = Source.CLAUDE, 5.0
 
-        def fetch(self, cancel):
+        def fetch(self):
             polls.append(time.monotonic())
             time.sleep(0.3)
             return Reading(at=time.time())
 
     monkeypatch.setattr("burn.quota.ACCOUNTS", (Account(),))
     return polls
-
-
-@pytest.fixture
-def closings(monkeypatch):
-    """Count the quota services that are closed."""
-    closed = []
-    close = burn.QuotaService.close
-    monkeypatch.setattr(burn.QuotaService, "close", lambda self: closed.append(1) or close(self))
-    return closed
-
-
-def test_documents_stop_polling_when_the_consumer_stops(tree, closings):
-    stream = burn.burn_documents(60, interval=0.01, remote=False)
-    next(stream)
-    assert closings == []
-    stream.close()
-    assert closings == [1]
-
-
-def test_latest_waits_for_quota(tree, asked, closings):
-    assert list(burn.burn_latest(60)["quotas"]) == ["cc"]
-    assert len(asked) == 1 and closings == [1]
 
 
 def test_latest_reads_while_it_waits_for_quota(tree, asked, monkeypatch):
@@ -422,7 +400,7 @@ def test_latest_reads_while_it_waits_for_quota(tree, asked, monkeypatch):
         MemoryStore, "sync", lambda self, window: time.sleep(0.3) or sync(self, window)
     )
     started = time.monotonic()
-    assert burn.burn_latest(60)["quotas"]
+    assert list(burn.burn_latest(60)["quotas"]) == ["cc"] and len(asked) == 1
     assert time.monotonic() - started < 0.5
 
 

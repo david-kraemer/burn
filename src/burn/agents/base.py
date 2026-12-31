@@ -11,7 +11,6 @@ from __future__ import annotations
 import dataclasses
 import json
 import pathlib
-import threading
 import typing
 from collections.abc import Iterable, Iterator
 
@@ -91,11 +90,10 @@ class Account(typing.Protocol):
         """The longest one request may take, in seconds."""
         ...
 
-    def fetch(self, cancel: threading.Event) -> Reading | None:
+    def fetch(self) -> Reading | None:
         """Ask once and return the answer, or None if this machine has no such account.
 
-        Raise :class:`QuotaUnavailable` if there is no answer. Once ``cancel``
-        is set, end any process this started and raise anything, promptly.
+        Raise :class:`QuotaUnavailable` if there is no answer.
         """
         ...
 

@@ -9,7 +9,6 @@ token for each request. Do not refresh or replace the token.
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import http.client
 import json
@@ -18,7 +17,6 @@ import pathlib
 import ssl
 import subprocess
 import sys
-import threading
 import time
 import typing
 import urllib.error
@@ -27,13 +25,6 @@ from collections.abc import Iterable, Iterator
 
 import certifi
 
-from ..background import (
-    Cancelled,
-    child_process,
-    future_result,
-    process_output,
-    run_detached,
-)
 from ..model import FANOUT_TOOLS, Call, Quota, Reading, Source, Spend, Tooling, Usage
 from ..text import id_short, iso_epoch
 from .base import (
@@ -130,45 +121,26 @@ class ClaudeAccount:
     timeout: float = 4.0  # For the credentials lookup and the request together.
     source: typing.ClassVar[Source] = Source.CLAUDE
 
-    def fetch(self, cancel: threading.Event) -> Reading:
-        if cancel.is_set():
-            raise Cancelled
+    def fetch(self) -> Reading:
         deadline = time.monotonic() + self.timeout
-        documents = _credentials_documents(deadline, cancel)
-        token = next(filter(None, map(_unexpired_token, documents)), None)
-        if token is None:
-            raise QuotaUnavailable("no unexpired token")
-        left = deadline - time.monotonic()
-        if cancel.is_set():
-            raise Cancelled
-        if left <= 0:
-            raise QuotaUnavailable("the credentials lookup used all the time")
-
-        request = urllib.request.Request(
-            USAGE_URL, headers={"Authorization": f"Bearer {token}", "anthropic-beta": OAUTH_BETA}
-        )
-        trusted = ssl.create_default_context(cafile=certifi.where())
-
-        def answer() -> object:
-            try:
-                with urllib.request.urlopen(request, timeout=left, context=trusted) as response:
-                    return json.load(response)
-            except urllib.error.HTTPError as refused:
-                refused.close()  # It is a response too, with a connection of its own.
-                raise
-
         try:
-            # On a thread of its own: nothing can interrupt a blocked request,
-            # but a cancelled one can be left behind.
-            report = future_result(run_detached(answer), deadline, cancel)
-        except urllib.error.HTTPError as refused:
-            raise QuotaUnavailable(str(refused), _retry_after(refused)) from refused
-        except (OSError, http.client.HTTPException, ValueError) as error:
-            raise QuotaUnavailable(str(error)) from error
-        try:
+            token = _token(self.timeout)
+            if token is None:
+                raise QuotaUnavailable("no unexpired token")
+            request = urllib.request.Request(
+                USAGE_URL,
+                headers={"Authorization": f"Bearer {token}", "anthropic-beta": OAUTH_BETA},
+            )
+            trusted = ssl.create_default_context(cafile=certifi.where())
+            left = deadline - time.monotonic()
+            with urllib.request.urlopen(request, timeout=left, context=trusted) as response:
+                report = json.load(response)
             return Reading(at=time.time(), windows=_windows(report), spend=_spend(report))
-        except (AttributeError, TypeError, ValueError) as error:
-            raise QuotaUnavailable("the answer makes no sense") from error
+        except urllib.error.HTTPError as refused:
+            refused.close()
+            raise QuotaUnavailable(str(refused), _retry_after(refused)) from refused
+        except FAILURES as error:
+            raise QuotaUnavailable(str(error)) from error
 
 
 def claude_usage(usage: dict) -> Usage:
@@ -233,8 +205,15 @@ def _blocks(message: dict) -> Iterator[dict]:
 # ------------------------------------------------------------- internals: quota
 
 
-def _credentials_documents(deadline: float, cancel: threading.Event) -> Iterator[str]:
-    """Yield each stored credentials document, in lookup order.
+# How a request can fail to give an answer. The last three: the answer makes no sense.
+FAILURES = (
+    OSError, http.client.HTTPException, subprocess.TimeoutExpired,
+    AttributeError, TypeError, ValueError,
+)
+
+
+def _token(timeout: float) -> str | None:
+    """Return the first unexpired OAuth token, in lookup order.
 
     1. The file named by BURN_CLAUDE_CREDENTIALS. If it is set, look nowhere
        else: another store can hold another account, whose quota would be
@@ -242,34 +221,27 @@ def _credentials_documents(deadline: float, cancel: threading.Event) -> Iterator
     2. On macOS, the login keychain.
     3. ``.credentials.json`` in CLAUDE_CONFIG_DIR, or in ``~/.claude``.
        Claude Code uses it where there is no keychain.
-
-    Each store is read only if the ones before it gave no unexpired token.
     """
     if named := os.environ.get(CREDENTIALS_VARIABLE):
-        yield _file_text(pathlib.Path(named))
-        return
+        return _file_token(pathlib.Path(named))
     if sys.platform == "darwin":
         lookup = ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"]
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            with child_process(lookup) as process:
-                document = process_output(process, deadline, cancel).decode(errors="replace")
-            yield document
-    home = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR") or pathlib.Path.home() / ".claude")
-    yield _file_text(home / ".credentials.json")
+        found = subprocess.run(lookup, capture_output=True, timeout=timeout)
+        if token := _unexpired_token(found.stdout):
+            return token
+    home = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
+    return _file_token(home / ".credentials.json")
 
 
-def _file_text(path: pathlib.Path) -> str:
-    """Return a file's text, or nothing if it cannot be read.
-
-    ``~`` stands for the home directory. An unknown ``~user`` is a RuntimeError.
-    """
+def _file_token(path: pathlib.Path) -> str | None:
+    """Return the token in a credentials file. ``~`` stands for the home directory."""
     try:
-        return path.expanduser().read_text(encoding="utf-8")
-    except (OSError, ValueError, RuntimeError):
-        return ""
+        return _unexpired_token(path.expanduser().read_bytes())
+    except (OSError, RuntimeError):  # RuntimeError: an unknown ``~user``.
+        return None
 
 
-def _unexpired_token(document: str) -> str | None:
+def _unexpired_token(document: bytes) -> str | None:
     """Return a credentials document's token. Return None if it is invalid or expired."""
     try:
         credentials = json.loads(document)["claudeAiOauth"]
@@ -316,11 +288,11 @@ def _spend(report: dict) -> Spend | None:
     if not isinstance(spend, dict) or not spend.get("enabled"):
         return None
     try:
-        # Amounts come in minor units, such as cents.
-        used, cap = (
-            amount["amount_minor"] / 10 ** amount.get("exponent", 2)
-            for amount in (spend["used"], spend["limit"])
-        )
-    except (KeyError, TypeError, ValueError, AttributeError):
+        return Spend(used=_money(spend["used"]), cap=_money(spend["limit"]))
+    except (KeyError, TypeError, ValueError):
         return None
-    return Spend(used=used, cap=cap)
+
+
+def _money(amount: dict) -> float:
+    """Convert a minor currency value, such as cents, to a major one."""
+    return amount["amount_minor"] / 10 ** amount.get("exponent", 2)

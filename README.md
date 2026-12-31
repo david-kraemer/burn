@@ -270,7 +270,7 @@ a report's lists may be; session rows are never cut).
 | Function | Returns |
 | --- | --- |
 | `burn_latest(window=300, *, source=None, project=None, sessions=(), sort="weight", remote=True)` | One document. Waits up to about ten seconds for quota data. |
-| `burn_documents(window=300, *, interval=2.0, source=None, project=None, sessions=(), sort="weight", remote=True)` | A generator of documents. Only the first waits for quota data. Its `close()` stops quota requests still running. |
+| `burn_documents(window=300, *, interval=2.0, source=None, project=None, sessions=(), sort="weight", remote=True)` | A generator of documents. Only the first waits for quota data. |
 | `burn_document(snapshot, query)` | The document for a `Snapshot` and `Query`. |
 | `burn_tools(query=None)`, `burn_turns`, `burn_cost`, `burn_waste` | One report document, read from the transcripts. |
 | `burn_session(targets, query=None)` | The report on the sessions with the given IDs or prefixes. |

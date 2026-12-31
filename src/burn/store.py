@@ -75,7 +75,12 @@ class MemoryStore:
                     self._files[path] = Position(harness.seed(path))
                 position = self._files[path]
                 position.swept_at = now
-                if lines := _appended_lines(path, position, harness):
+                lines, start, end = _appended_lines(path, position.offset)
+                if start < position.offset:
+                    # Rewritten. The old content's state must not reach the new.
+                    position.carry = harness.seed(path)
+                position.offset = end
+                if lines:
                     self._absorb(harness.source, harness.parse(lines, position.carry))
         # Retain double the window, so one widen ("+") needs no re-read.
         self._forget(now - span * 2)
@@ -144,27 +149,22 @@ class Position:
     swept_at: float = 0.0  # When a sweep last returned the file. See _forget().
 
 
-def _appended_lines(path: pathlib.Path, position: Position, harness: Harness) -> list[str]:
-    """Read the whole lines past a file's position, and move the position past them.
+def _appended_lines(path: pathlib.Path, offset: int) -> tuple[list[str], int, int]:
+    """Return a file's whole lines past ``offset``, and where they start and end.
 
-    A file shorter than its position was rewritten or rotated. Start it over
-    with a new carry, so the old content's state does not bleed into the new.
+    A file shorter than ``offset`` was rewritten or rotated: read it from the start.
     """
     try:
         with path.open("rb") as handle:
             size = os.fstat(handle.fileno()).st_size
-            if size < position.offset:
-                position.offset, position.carry = 0, harness.seed(path)
-            if size == position.offset:
-                return []
-            handle.seek(position.offset)
+            start = offset if size >= offset else 0
+            handle.seek(start)
             blob = handle.read()
     except OSError:
-        return []
-    end = blob.rfind(b"\n")
-    if end < 0:  # Wait for the rest of a partial line.
-        return []
-    position.offset += end + 1
+        return [], offset, offset
+    end = blob.rfind(b"\n") + 1
+    if end == 0:  # Nothing new, or a partial line: wait for the rest.
+        return [], start, start
     # Split on "\n" only: str.splitlines() also breaks on other separators
     # legal inside a JSON string, which would corrupt a record containing one.
-    return blob[:end].decode("utf-8", "replace").split("\n")
+    return blob[: end - 1].decode("utf-8", "replace").split("\n"), start, start + end
